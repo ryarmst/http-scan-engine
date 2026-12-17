@@ -1,5 +1,6 @@
 //! Core wire types, chained insertion points, derived-value pipeline, metrics, and shared contracts.
 
+pub mod body;
 pub mod derived;
 pub mod error;
 pub mod insertion;
@@ -7,6 +8,8 @@ pub mod metrics;
 pub mod options;
 pub mod types;
 pub mod wire;
+
+pub use body::{BodyCollector, CollectedBody};
 
 pub use derived::{
     apply_derived_fields, DerivedField, DerivedFunction, DigestFormat, MaterializeContext,
@@ -23,8 +26,8 @@ pub use metrics::{
 };
 pub use options::{
     BatchPrepareReport, BatchResult, ClientCertConfig, ClientFingerprintProfile, ConnectOptions,
-    ProxyConfig, RedirectPolicy, RequestOptions, RequestPlan, ScopeGuardrail, SocketOptions,
-    SyncStrategy, TimeoutConfig, TlsProfile,
+    Http2Profile, ProxyConfig, PseudoHeader, RedirectPolicy, RequestOptions, RequestPlan,
+    ScopeGuardrail, SocketOptions, SyncStrategy, TimeoutConfig, TlsProfile,
 };
 pub use types::{
     Attribution, BatchId, BatchItemId, ConnectionId, ConnectionMetadata, Criterion, CriterionKind,

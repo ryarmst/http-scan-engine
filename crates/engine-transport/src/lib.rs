@@ -72,7 +72,9 @@ impl TransportConnector {
             Scheme::Http => Ok(ConnectedTransport {
                 stream: InstrumentedStream::new(TransportStream::Plain(tcp_out.stream)),
                 protocol: match target.protocol {
-                    ProtocolPreference::Http2PriorKnowledge => Protocol::Http2,
+                    ProtocolPreference::Http2PriorKnowledge | ProtocolPreference::Http2Only => {
+                        Protocol::Http2
+                    }
                     _ => Protocol::Http1_1,
                 },
                 local_addr,
@@ -85,10 +87,11 @@ impl TransportConnector {
             Scheme::Https => {
                 let default_alpn: Vec<Vec<u8>> = match target.protocol {
                     ProtocolPreference::Http1Only => vec![b"http/1.1".to_vec()],
-                    ProtocolPreference::Http2Only => vec![b"h2".to_vec()],
-                    ProtocolPreference::Auto | ProtocolPreference::Http2PriorKnowledge => {
-                        // In Milestone 1, prefer http/1.1 until Milestone 2's H2 codec lands.
-                        vec![b"http/1.1".to_vec()]
+                    ProtocolPreference::Http2Only | ProtocolPreference::Http2PriorKnowledge => {
+                        vec![b"h2".to_vec()]
+                    }
+                    ProtocolPreference::Auto => {
+                        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
                     }
                     ProtocolPreference::Http3Only => unreachable!(),
                 };
@@ -108,7 +111,15 @@ impl TransportConnector {
 
                 let negotiated = match tls_meta.alpn.as_deref() {
                     Some("h2") => Protocol::Http2,
-                    _ => Protocol::Http1_1,
+                    _ => {
+                        if target.protocol == ProtocolPreference::Http2Only {
+                            return Err(EngineError::UnsupportedProtocol(format!(
+                                "server did not negotiate HTTP/2 via ALPN (negotiated={:?})",
+                                tls_meta.alpn
+                            )));
+                        }
+                        Protocol::Http1_1
+                    }
                 };
 
                 Ok(ConnectedTransport {

@@ -228,8 +228,10 @@ name = "engine-core"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "brotli",
  "bytes",
  "chrono",
+ "flate2",
  "hex",
  "hmac",
  "rand 0.8.8",
@@ -247,7 +249,6 @@ dependencies = [
 name = "engine-h1"
 version = "0.1.0"
 dependencies = [
- "brotli",
  "bytes",
  "chrono",
  "engine-core",
@@ -261,7 +262,11 @@ dependencies = [
 name = "engine-h2"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "chrono",
  "engine-core",
+ "engine-transport",
+ "tokio",
 ]
 
 [[package]]

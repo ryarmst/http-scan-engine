@@ -6,10 +6,11 @@ use bytes::Bytes;
 use engine_core::{
     apply_derived_fields, BatchId, BatchItemId, BatchPrepareReport, BatchResult, ConnectOptions,
     ConnectionId, ConnectionMetadata, EngineError, ExchangeError, ExchangeId, ExchangeMetrics,
-    ExchangeRecord, MaterializeContext, Protocol, RequestPlan, ScopeGuardrail, SentRequest,
-    SyncStrategy, WireRequest,
+    ExchangeRecord, Http2Profile, MaterializeContext, Protocol, ProtocolPreference, RequestPlan,
+    Scheme, ScopeGuardrail, SentRequest, SyncStrategy, WireRequest,
 };
 use engine_h1::{serialize_request, split_tail, ConnTimings, H1Connection};
+use engine_h2::{H2ConnTimings, H2Connection, StagedH2Stream};
 use engine_transport::TransportConnector;
 use tokio::sync::{Barrier, Semaphore};
 
@@ -46,6 +47,14 @@ struct StagedH1Item {
     conn_timings: ConnTimings,
 }
 
+struct StagedH2Batch {
+    conn: H2Connection,
+    meta: ConnectionMetadata,
+    conn_timings: H2ConnTimings,
+    plans: Vec<RequestPlan>,
+    streams: Vec<StagedH2Stream>,
+}
+
 pub struct DefaultRequestBatch {
     batch_id: BatchId,
     strategy: SyncStrategy,
@@ -54,6 +63,7 @@ pub struct DefaultRequestBatch {
     guardrail: ScopeGuardrail,
     queued: Vec<QueuedItem>,
     staged_h1: Option<Vec<StagedH1Item>>,
+    staged_h2: Option<StagedH2Batch>,
 }
 
 impl DefaultRequestBatch {
@@ -71,6 +81,7 @@ impl DefaultRequestBatch {
             guardrail,
             queued: Vec::new(),
             staged_h1: None,
+            staged_h2: None,
         }
     }
 
@@ -124,8 +135,117 @@ impl RequestBatch for DefaultRequestBatch {
     async fn prepare(&mut self) -> Result<BatchPrepareReport, EngineError> {
         let start = Instant::now();
         match &self.strategy {
-            SyncStrategy::Http2SinglePacket { .. } => {
-                return Err(engine_h2::not_yet_implemented());
+            SyncStrategy::Http2SinglePacket {
+                warm_ping,
+                final_frame_split_bytes,
+                ..
+            } => {
+                let warm_ping = *warm_ping;
+                let split_bytes = *final_frame_split_bytes;
+                let items: Vec<QueuedItem> = self.queued.drain(..).collect();
+                if items.is_empty() {
+                    return Ok(BatchPrepareReport {
+                        batch_id: self.batch_id,
+                        staged_count: 0,
+                        prepare_duration: start.elapsed(),
+                    });
+                }
+
+                // Validate guardrail & materialize derived fields for every item upfront.
+                let mut prepared_items = Vec::with_capacity(items.len());
+                let mut plans = Vec::with_capacity(items.len());
+                for item in items {
+                    let url = item.plan.effective_url();
+                    self.guardrail
+                        .check_url_and_safety(&url, item.plan.options.safety_class)?;
+                    let materialized = if item.plan.derived_fields.is_empty() {
+                        item.plan.request.clone()
+                    } else {
+                        apply_derived_fields(
+                            item.plan.request.clone(),
+                            &item.plan.derived_fields,
+                            &MaterializeContext::default(),
+                        )?
+                    };
+                    prepared_items.push((
+                        materialized,
+                        item.plan.target.clone(),
+                        item.plan.options.clone(),
+                    ));
+                    plans.push(item.plan);
+                }
+
+                // Dial ONE shared HTTP/2 connection using the first item's target & profiles.
+                let first = &plans[0];
+                let mut dial_target = first.target.clone();
+                dial_target.protocol = match dial_target.scheme {
+                    Scheme::Https => ProtocolPreference::Http2Only,
+                    Scheme::Http => ProtocolPreference::Http2PriorKnowledge,
+                };
+                let tls_profile = first
+                    .options
+                    .tls_profile
+                    .clone()
+                    .or_else(|| first.options.client_fingerprint.as_ref().map(|f| f.tls.clone()));
+                let h2_profile = first
+                    .options
+                    .client_fingerprint
+                    .as_ref()
+                    .map(|f| f.http2.clone())
+                    .unwrap_or_else(Http2Profile::default);
+
+                let connect_opts = ConnectOptions {
+                    timeouts: first.options.timeouts.clone(),
+                    tls_profile,
+                    http2_profile: Some(h2_profile.clone()),
+                    proxy: first.options.proxy.clone(),
+                    socket_opts: first.options.socket_opts.clone(),
+                };
+                let connected = self
+                    .connector
+                    .connect(&dial_target, &connect_opts, None)
+                    .await?;
+                if connected.protocol != Protocol::Http2 {
+                    return Err(EngineError::UnsupportedProtocol(
+                        "Http2SinglePacket requires an HTTP/2 connection".into(),
+                    ));
+                }
+
+                let meta = ConnectionMetadata {
+                    connection_id: ConnectionId::new(),
+                    reused: false,
+                    protocol: Protocol::Http2,
+                    local_addr: connected.local_addr,
+                    remote_addr: connected.remote_addr,
+                    tls: connected.tls,
+                    stream_id: None,
+                };
+                let conn_timings = H2ConnTimings {
+                    queue_wait: Duration::ZERO,
+                    dns: connected.dns_duration,
+                    tcp_connect: Some(connected.tcp_connect_duration),
+                    tls_handshake: connected.tls_handshake_duration,
+                };
+
+                let mut h2 = H2Connection::handshake(connected.stream, h2_profile).await?;
+                let streams = h2
+                    .stage_single_packet(&prepared_items, split_bytes, warm_ping)
+                    .await?;
+                let staged_count = streams.len();
+
+                self.staged_h2 = Some(StagedH2Batch {
+                    conn: h2,
+                    meta,
+                    conn_timings,
+                    plans,
+                    streams,
+                });
+
+                Ok(BatchPrepareReport {
+                    batch_id: self.batch_id,
+                    staged_count,
+                    prepare_duration: start.elapsed(),
+                })
             }
             SyncStrategy::Http3Burst => {
                 return Err(engine_h3::unsupported_error());
@@ -169,6 +289,7 @@ impl RequestBatch for DefaultRequestBatch {
                         let connect_opts = ConnectOptions {
                             timeouts: item.plan.options.timeouts.clone(),
                             tls_profile: item.plan.options.tls_profile.clone(),
+                            http2_profile: None,
                             proxy: item.plan.options.proxy.clone(),
                             socket_opts: item.plan.options.socket_opts.clone(),
                         };
@@ -237,7 +358,58 @@ impl RequestBatch for DefaultRequestBatch {
 
     async fn release(mut self: Box<Self>) -> Result<BatchResult, EngineError> {
         match self.strategy.clone() {
-            SyncStrategy::Http2SinglePacket { .. } => Err(engine_h2::not_yet_implemented()),
+            SyncStrategy::Http2SinglePacket { use_tcp_cork, .. } => {
+                if self.staged_h2.is_none() {
+                    self.prepare().await?;
+                }
+                let batch_id = self.batch_id;
+                let Some(mut staged) = self.staged_h2.take() else {
+                    return Ok(BatchResult {
+                        batch_id,
+                        strategy: self.strategy,
+                        exchanges: Vec::new(),
+                        send_spread: Duration::ZERO,
+                        ttfb_spread: None,
+                    });
+                };
+
+                let outputs = staged
+                    .conn
+                    .release_single_packet(staged.streams, use_tcp_cork, staged.conn_timings)
+                    .await?;
+
+                let mut exchanges = Vec::with_capacity(outputs.len());
+                for (idx, (out, plan)) in outputs.into_iter().zip(staged.plans).enumerate() {
+                    let mut meta = staged.meta.clone();
+                    meta.reused = idx > 0;
+                    meta.stream_id = Some(out.stream_id as u64);
+                    exchanges.push(ExchangeRecord {
+                        exchange_id: ExchangeId::new(),
+                        job_id: None,
+                        batch_id: Some(batch_id),
+                        session_slot: plan.options.session_slot.clone(),
+                        sequence: idx as u64,
+                        attribution: plan.attribution,
+                        applied_payloads: Vec::new(),
+                        target: plan.target,
+                        request: out.sent_request,
+                        response: Some(out.response),
+                        error: None,
+                        connection: meta,
+                        metrics: out.metrics,
+                        trigger_hits: Vec::new(),
+                    });
+                }
+
+                let (send_spread, ttfb_spread) = Self::compute_spreads(&exchanges);
+                Ok(BatchResult {
+                    batch_id,
+                    strategy: self.strategy,
+                    exchanges,
+                    send_spread,
+                    ttfb_spread,
+                })
+            }
             SyncStrategy::Http3Burst => Err(engine_h3::unsupported_error()),
             SyncStrategy::Concurrent { max_in_flight } => {
                 let sem = Arc::new(Semaphore::new(max_in_flight.max(1)));

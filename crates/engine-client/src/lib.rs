@@ -10,4 +10,4 @@ pub mod pool;
 pub use batch::{DefaultRequestBatch, RequestBatch};
 pub use engine::{DefaultHttpEngine, HttpEngine, HttpEngineBuilder};
 pub use hooks::{EngineHook, RequestContext, WireDirection};
-pub use pinned::{H1PinnedConnection, PinnedConnection};
+pub use pinned::{H1PinnedConnection, H2PinnedConnection, PinnedConnection};

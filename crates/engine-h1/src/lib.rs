@@ -3,11 +3,10 @@
 
 pub mod codec;
 pub mod conn;
-pub mod decompress;
 
 pub use codec::{serialize_request, split_tail, try_parse_head, BodyFraming, ChunkStep, ChunkedDecoder, ParsedHead};
 pub use conn::{ConnTimings, H1Connection, H1ExchangeOutput};
-pub use decompress::{BodyCollector, CollectedBody};
+pub use engine_core::{BodyCollector, CollectedBody};
 
 #[cfg(test)]
 mod tests {

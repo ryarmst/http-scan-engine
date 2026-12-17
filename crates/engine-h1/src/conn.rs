@@ -10,7 +10,7 @@ use engine_transport::{mono_now_ns, InstrumentedStream, UpgradedStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::codec::{serialize_request, try_parse_head, BodyFraming, ChunkStep, ChunkedDecoder};
-use crate::decompress::BodyCollector;
+use engine_core::BodyCollector;
 
 /// Result of executing one HTTP/1.x exchange on an `H1Connection`.
 pub struct H1ExchangeOutput {

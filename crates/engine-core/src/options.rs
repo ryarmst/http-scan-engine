@@ -66,11 +66,115 @@ pub struct TlsProfile {
     pub impersonate_preset: Option<String>,
 }
 
+/// Pseudo-header ordering for HTTP/2 fingerprinting (e.g. Chrome `m,a,s,p` vs Firefox `m,p,a,s`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PseudoHeader {
+    Method,
+    Authority,
+    Scheme,
+    Path,
+}
+
+/// Low-level HTTP/2 wire profile controlling initial SETTINGS order/values,
+/// initial connection WINDOW_UPDATE, and pseudo-header ordering (Akamai/JA4H fingerprint).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Http2Profile {
+    pub initial_settings: Vec<(u16, u32)>,
+    pub initial_connection_window_update: Option<u32>,
+    pub pseudo_header_order: [PseudoHeader; 4],
+    pub max_frame_size: usize,
+}
+
+impl Default for Http2Profile {
+    fn default() -> Self {
+        Self {
+            initial_settings: vec![
+                (0x1, 65536),  // HEADER_TABLE_SIZE
+                (0x2, 0),      // ENABLE_PUSH
+                (0x4, 131072), // INITIAL_WINDOW_SIZE
+                (0x5, 16384),  // MAX_FRAME_SIZE
+            ],
+            initial_connection_window_update: Some(1_048_576),
+            pseudo_header_order: [
+                PseudoHeader::Method,
+                PseudoHeader::Authority,
+                PseudoHeader::Scheme,
+                PseudoHeader::Path,
+            ],
+            max_frame_size: 16384,
+        }
+    }
+}
+
+impl Http2Profile {
+    /// Chrome-like HTTP/2 SETTINGS order (`1,2,4,6`), connection window update (`15663105`),
+    /// and `m,a,s,p` pseudo-header order.
+    pub fn chrome() -> Self {
+        Self {
+            initial_settings: vec![
+                (0x1, 65536),   // HEADER_TABLE_SIZE
+                (0x2, 0),       // ENABLE_PUSH
+                (0x4, 6291456), // INITIAL_WINDOW_SIZE
+                (0x6, 262144),  // MAX_HEADER_LIST_SIZE
+            ],
+            initial_connection_window_update: Some(15_663_105),
+            pseudo_header_order: [
+                PseudoHeader::Method,
+                PseudoHeader::Authority,
+                PseudoHeader::Scheme,
+                PseudoHeader::Path,
+            ],
+            max_frame_size: 16384,
+        }
+    }
+
+    /// Firefox-like HTTP/2 SETTINGS and `m,p,a,s` pseudo-header order.
+    pub fn firefox() -> Self {
+        Self {
+            initial_settings: vec![
+                (0x1, 65536),
+                (0x4, 131072),
+                (0x5, 16384),
+            ],
+            initial_connection_window_update: Some(12_517_377),
+            pseudo_header_order: [
+                PseudoHeader::Method,
+                PseudoHeader::Path,
+                PseudoHeader::Authority,
+                PseudoHeader::Scheme,
+            ],
+            max_frame_size: 16384,
+        }
+    }
+
+    /// Safari-like HTTP/2 SETTINGS and `m,s,p,a` pseudo-header order.
+    pub fn safari() -> Self {
+        Self {
+            initial_settings: vec![
+                (0x2, 0),
+                (0x3, 100),
+                (0x4, 2097152),
+            ],
+            initial_connection_window_update: Some(10_485_760),
+            pseudo_header_order: [
+                PseudoHeader::Method,
+                PseudoHeader::Scheme,
+                PseudoHeader::Path,
+                PseudoHeader::Authority,
+            ],
+            max_frame_size: 16384,
+        }
+    }
+}
+
 /// Composite browser fingerprint profile (TLS + HTTP/2 SETTINGS + default header ordering).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientFingerprintProfile {
     pub name: String,
     pub tls: TlsProfile,
+    #[serde(default)]
+    pub http2: Http2Profile,
     pub default_header_order: Vec<String>,
 }
 
@@ -251,6 +355,7 @@ impl RequestPlan {
 pub struct ConnectOptions {
     pub timeouts: TimeoutConfig,
     pub tls_profile: Option<TlsProfile>,
+    pub http2_profile: Option<Http2Profile>,
     pub proxy: Option<ProxyConfig>,
     pub socket_opts: SocketOptions,
 }

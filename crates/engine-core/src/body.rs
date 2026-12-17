@@ -1,8 +1,9 @@
 use std::io::Read;
 
 use bytes::{Bytes, BytesMut};
-use engine_core::{BodyMetricsSnapshot, ParseAnomaly, StreamingBodyMetrics};
 use flate2::read::{DeflateDecoder, GzDecoder};
+
+use crate::{BodyMetricsSnapshot, ParseAnomaly, StreamingBodyMetrics};
 
 /// Accumulates wire body bytes, optionally decompresses with a strict bomb cap,
 /// feeds `StreamingBodyMetrics`, and caps the retained `WireResponse.body`.
@@ -12,8 +13,6 @@ pub struct BodyCollector {
     raw_encoded: Vec<u8>,
     max_store_bytes: usize,
     max_decoded_bytes: usize,
-    /// When no Content-Encoding is present, we stream directly into metrics + bounded store
-    /// without buffering the full wire body in RAM.
     direct_metrics: Option<StreamingBodyMetrics>,
     direct_store: BytesMut,
     direct_truncated: bool,
@@ -72,13 +71,10 @@ impl BodyCollector {
             } else {
                 self.direct_truncated = true;
             }
-        } else {
-            // Cap raw compressed buffer to max_decoded_bytes as well to bound memory.
-            if self.raw_encoded.len() < self.max_decoded_bytes {
-                let remaining = self.max_decoded_bytes - self.raw_encoded.len();
-                let take = remaining.min(chunk.len());
-                self.raw_encoded.extend_from_slice(&chunk[..take]);
-            }
+        } else if self.raw_encoded.len() < self.max_decoded_bytes {
+            let remaining = self.max_decoded_bytes - self.raw_encoded.len();
+            let take = remaining.min(chunk.len());
+            self.raw_encoded.extend_from_slice(&chunk[..take]);
         }
     }
 
@@ -127,7 +123,6 @@ impl BodyCollector {
                 &mut self.anomalies,
             ),
             _ => {
-                // Unknown Content-Encoding: treat bytes as-is without failing.
                 metrics.update(&self.raw_encoded);
                 let take = self.max_store_bytes.min(self.raw_encoded.len());
                 stored.extend_from_slice(&self.raw_encoded[..take]);
@@ -143,7 +138,6 @@ impl BodyCollector {
                 encoding: enc.to_string(),
                 detail: err_msg,
             });
-            // Fall back to raw wire bytes so caller still sees what the server sent.
             metrics = StreamingBodyMetrics::new();
             metrics.update(&self.raw_encoded);
             stored.clear();

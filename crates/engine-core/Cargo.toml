@@ -6,8 +6,10 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+brotli.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+flate2.workspace = true
 hex.workspace = true
 hmac.workspace = true
 rand.workspace = true
