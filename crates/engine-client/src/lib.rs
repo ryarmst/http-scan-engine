@@ -1,13 +1,29 @@
 //! High-level HTTP engine client: keep-alive connection pool, pinned connections,
-//! middleware hooks, scope guardrails, and synchronized request batches (gates).
+//! middleware hooks, scope guardrails, synchronized gates, multi-step flows,
+//! session slots, safe-scan health monitor, rate budgets, and pluggable sinks.
 
 pub mod batch;
 pub mod engine;
+pub mod flow;
 pub mod hooks;
+pub mod job_runner;
 pub mod pinned;
 pub mod pool;
+pub mod rate;
+pub mod safety;
+pub mod session;
+pub mod sinks;
 
 pub use batch::{DefaultRequestBatch, RequestBatch};
 pub use engine::{DefaultHttpEngine, HttpEngine, HttpEngineBuilder};
 pub use hooks::{EngineHook, RequestContext, WireDirection};
+pub use job_runner::{JobHandle, ScanContext, ScanProgram};
 pub use pinned::{H1PinnedConnection, H2PinnedConnection, PinnedConnection};
+pub use rate::{JobRateLimiter, PayloadStore, RateBudgetManager};
+pub use safety::{HealthDecision, HealthMonitor};
+pub use session::{header_placement, parse_set_cookie_pair, SessionSlotManager, SlotObserveOutcome};
+pub use sinks::{
+    canonical_json_string, exchange_to_wasms_har, ChannelSink, ExchangeQueryFilter, ExchangeSink,
+    ExchangeSummaryRow, FanoutSink, HarSink, JsonlSink, MemorySink, RedactionNote, SqliteSink,
+    WasmsHarExchange, WasmsRedactionRules,
+};

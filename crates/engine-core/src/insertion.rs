@@ -941,12 +941,79 @@ fn apply_single_insertion(
                         .unwrap_or_default();
                     body = Bytes::from(out);
                 }
-                LocatorStep::MultipartField { .. }
-                | LocatorStep::XmlElementPath { .. }
-                | LocatorStep::GraphQlInlineArg { .. } => {
-                    return Err(EngineError::Insertion(format!(
-                        "locator {first:?} is scheduled for Milestone 3"
-                    )));
+                LocatorStep::XmlElementPath { path } => {
+                    let parts: Vec<&str> = path
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let body_str = String::from_utf8_lossy(&body);
+                    let (inner_s, inner_e) = crate::criteria::find_xml_element_inner_span(&body_str, &parts)
+                        .ok_or_else(|| {
+                            EngineError::Insertion(format!("XML element path not found: '{path}'"))
+                        })?;
+                    let replacement = transform_nested(
+                        &body_str.as_bytes()[inner_s..inner_e],
+                        rest,
+                        payload,
+                        ip.operation,
+                    )?
+                    .unwrap_or_default();
+                    let mut out = Vec::with_capacity(body_str.len() + replacement.len());
+                    out.extend_from_slice(&body_str.as_bytes()[..inner_s]);
+                    out.extend_from_slice(&replacement);
+                    out.extend_from_slice(&body_str.as_bytes()[inner_e..]);
+                    body = Bytes::from(out);
+                }
+                LocatorStep::GraphQlInlineArg { path } => {
+                    // Locate `argName: <value>` inside either raw GraphQL body or JSON `{"query": "..."}`.
+                    let arg_name = path.rsplit('.').next().unwrap_or(path);
+                    let pat = format!(
+                        r#"(?P<prefix>\b{}\s*:\s*)(?P<val>"(?:\\.|[^"\\])*"|[^\s,\)\}}]+)"#,
+                        regex::escape(arg_name)
+                    );
+                    let re = Regex::new(&pat)
+                        .map_err(|e| EngineError::Insertion(format!("bad GraphQL arg regex: {e}")))?;
+
+                    let mutate_gql = |query_text: &str| -> Result<String, EngineError> {
+                        let caps = re.captures(query_text).ok_or_else(|| {
+                            EngineError::Insertion(format!("GraphQL inline arg '{arg_name}' not found"))
+                        })?;
+                        let val_m = caps.name("val").unwrap();
+                        let replacement = transform_nested(
+                            val_m.as_str().as_bytes(),
+                            rest,
+                            payload,
+                            ip.operation,
+                        )?
+                        .unwrap_or_default();
+                        let mut out = String::with_capacity(query_text.len() + replacement.len());
+                        out.push_str(&query_text[..val_m.start()]);
+                        out.push_str(&String::from_utf8_lossy(&replacement));
+                        out.push_str(&query_text[val_m.end()..]);
+                        Ok(out)
+                    };
+
+                    if let Ok(mut doc) = serde_json::from_slice::<JsonValue>(&body) {
+                        if let Some(q) = doc.get("query").and_then(|v| v.as_str()).map(str::to_string) {
+                            let new_q = mutate_gql(&q)?;
+                            doc["query"] = JsonValue::String(new_q);
+                            body = Bytes::from(serde_json::to_vec(&doc).map_err(|e| {
+                                EngineError::Insertion(format!("JSON serialize failed: {e}"))
+                            })?);
+                        } else {
+                            return Err(EngineError::Insertion(
+                                "GraphQL JSON body missing 'query' field".into(),
+                            ));
+                        }
+                    } else {
+                        let raw = String::from_utf8_lossy(&body);
+                        body = Bytes::from(mutate_gql(&raw)?);
+                    }
+                }
+                LocatorStep::MultipartField { .. } => {
+                    return Err(EngineError::Insertion(
+                        "MultipartField locator is not yet implemented".into(),
+                    ));
                 }
             }
 

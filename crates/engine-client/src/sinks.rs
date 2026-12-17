@@ -1,0 +1,785 @@
+//! Pluggable `ExchangeSink` implementations:
+//! - `ChannelSink`: real-time in-process streaming (`mpsc`)
+//! - `JsonlSink`: append-only newline-delimited JSON
+//! - `HarSink` + canonical WASMS-aligned HAR 1.2 exporter (`sha256:` content-addressed + optional redaction)
+//! - `SqliteSink`: WAL-mode SQLite with indexed metrics + typed `Attribution` columns + job checkpoints + query/summary API
+//! - `FanoutSink`: multi-sink composition
+
+use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex as StdMutex};
+
+use async_trait::async_trait;
+use engine_core::{EngineError, EngineEvent, ExchangeId, ExchangeRecord, JobId, RawHeader};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map as JsonMap, Value as JsonValue};
+use sha2::{Digest, Sha256};
+
+#[async_trait]
+pub trait ExchangeSink: Send + Sync {
+    async fn on_exchange(&self, record: Arc<ExchangeRecord>) -> Result<(), EngineError>;
+    async fn on_event(&self, _event: &EngineEvent) -> Result<(), EngineError> {
+        Ok(())
+    }
+    async fn flush(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+}
+
+/// Streams exchanges over a Tokio `mpsc::Sender` (feeds analyzers, tests, and WebSocket bridges).
+pub struct ChannelSink {
+    tx: tokio::sync::mpsc::Sender<Arc<ExchangeRecord>>,
+}
+
+impl ChannelSink {
+    pub fn new(tx: tokio::sync::mpsc::Sender<Arc<ExchangeRecord>>) -> Self {
+        Self { tx }
+    }
+}
+
+#[async_trait]
+impl ExchangeSink for ChannelSink {
+    async fn on_exchange(&self, record: Arc<ExchangeRecord>) -> Result<(), EngineError> {
+        let _ = self.tx.send(record).await;
+        Ok(())
+    }
+}
+
+/// Composes multiple sinks concurrently.
+pub struct FanoutSink {
+    sinks: Vec<Arc<dyn ExchangeSink>>,
+}
+
+impl FanoutSink {
+    pub fn new(sinks: Vec<Arc<dyn ExchangeSink>>) -> Self {
+        Self { sinks }
+    }
+}
+
+#[async_trait]
+impl ExchangeSink for FanoutSink {
+    async fn on_exchange(&self, record: Arc<ExchangeRecord>) -> Result<(), EngineError> {
+        for s in &self.sinks {
+            s.on_exchange(record.clone()).await?;
+        }
+        Ok(())
+    }
+
+    async fn on_event(&self, event: &EngineEvent) -> Result<(), EngineError> {
+        for s in &self.sinks {
+            s.on_event(event).await?;
+        }
+        Ok(())
+    }
+
+    async fn flush(&self) -> Result<(), EngineError> {
+        for s in &self.sinks {
+            s.flush().await?;
+        }
+        Ok(())
+    }
+}
+
+/// Append-only newline-delimited JSON sink.
+pub struct JsonlSink {
+    writer: StdMutex<BufWriter<std::fs::File>>,
+}
+
+impl JsonlSink {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, EngineError> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(EngineError::Io)?;
+        Ok(Self {
+            writer: StdMutex::new(BufWriter::new(file)),
+        })
+    }
+}
+
+#[async_trait]
+impl ExchangeSink for JsonlSink {
+    async fn on_exchange(&self, record: Arc<ExchangeRecord>) -> Result<(), EngineError> {
+        let line = serde_json::to_string(&*record)
+            .map_err(|e| EngineError::Serialization(e.to_string()))?;
+        let mut w = self.writer.lock().unwrap();
+        writeln!(w, "{line}").map_err(EngineError::Io)?;
+        Ok(())
+    }
+
+    async fn flush(&self) -> Result<(), EngineError> {
+        self.writer.lock().unwrap().flush().map_err(EngineError::Io)
+    }
+}
+
+// --- WASMS-Aligned HAR 1.2 Exporter & Sink ---
+
+/// Redaction rules matching `@wasms/core` `toExchange` (default: unredacted per WASMS ADR 0022).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WasmsRedactionRules {
+    #[serde(default)]
+    pub headers: Vec<String>,
+    #[serde(default)]
+    pub all_cookies: bool,
+    #[serde(default)]
+    pub query_params: Vec<String>,
+}
+
+impl WasmsRedactionRules {
+    /// Standard credential headers defined in WASMS `evidence.md`.
+    pub fn standard_credentials() -> Self {
+        Self {
+            headers: vec![
+                "authorization".into(),
+                "proxy-authorization".into(),
+                "cookie".into(),
+                "set-cookie".into(),
+                "x-api-key".into(),
+                "x-auth-token".into(),
+            ],
+            all_cookies: true,
+            query_params: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RedactionNote {
+    pub location: String,
+    pub name: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WasmsHarExchange {
+    pub hash: String,
+    pub entry: JsonValue,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redactions: Vec<RedactionNote>,
+    pub source: String,
+}
+
+/// Convert an `ExchangeRecord` into a canonical HAR 1.2 entry + WASMS `sha256:` hash
+/// (volatile timing fields stripped prior to canonical key-sorted JSON hashing).
+pub fn exchange_to_wasms_har(
+    rec: &ExchangeRecord,
+    redaction: Option<&WasmsRedactionRules>,
+    source: &str,
+) -> WasmsHarExchange {
+    let mut redactions = Vec::new();
+    let method = rec
+        .request
+        .request
+        .method_bytes()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_else(|| "GET".to_string());
+    let path = rec
+        .request
+        .request
+        .target_bytes()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_else(|| "/".to_string());
+    let url = if path.starts_with("http://") || path.starts_with("https://") {
+        path
+    } else if path.starts_with('/') {
+        format!("{}{}", rec.target.origin_url(), path)
+    } else {
+        format!("{}/{}", rec.target.origin_url(), path)
+    };
+
+    let req_headers: Vec<JsonValue> = match &rec.request.request {
+        engine_core::WireRequest::Structured { headers, .. } => {
+            headers_to_har(headers, "request-header", redaction, &mut redactions)
+        }
+        _ => Vec::new(),
+    };
+    let req_body = match &rec.request.request {
+        engine_core::WireRequest::Structured { body, .. } if !body.is_empty() => {
+            Some(json!({ "text": String::from_utf8_lossy(body) }))
+        }
+        _ => None,
+    };
+
+    let (status, status_text, resp_headers, resp_body_text, resp_mime) = match &rec.response {
+        Some(r) => (
+            r.status_code.unwrap_or(0),
+            String::from_utf8_lossy(&r.raw_status_line).into_owned(),
+            headers_to_har(&r.headers, "response-header", redaction, &mut redactions),
+            String::from_utf8_lossy(&r.body).into_owned(),
+            rec.metrics
+                .content_type
+                .clone()
+                .unwrap_or_else(|| "application/octet-stream".into()),
+        ),
+        None => (0, String::new(), Vec::new(), String::new(), "application/octet-stream".into()),
+    };
+
+    let mut req_obj = JsonMap::new();
+    req_obj.insert("method".into(), json!(method));
+    req_obj.insert("url".into(), json!(url));
+    req_obj.insert("httpVersion".into(), json!(rec.metrics.protocol.as_str()));
+    req_obj.insert("headers".into(), JsonValue::Array(req_headers));
+    req_obj.insert("headersSize".into(), json!(-1));
+    req_obj.insert("bodySize".into(), json!(rec.metrics.request_body_bytes));
+    if let Some(pd) = req_body {
+        req_obj.insert("postData".into(), pd);
+    }
+
+    let mut resp_obj = JsonMap::new();
+    resp_obj.insert("status".into(), json!(status));
+    resp_obj.insert("statusText".into(), json!(status_text));
+    resp_obj.insert("httpVersion".into(), json!(rec.metrics.protocol.as_str()));
+    resp_obj.insert("headers".into(), JsonValue::Array(resp_headers));
+    resp_obj.insert(
+        "content".into(),
+        json!({
+            "size": rec.metrics.response_body_decoded_bytes,
+            "mimeType": resp_mime,
+            "text": resp_body_text,
+        }),
+    );
+    resp_obj.insert("headersSize".into(), json!(rec.metrics.response_header_bytes));
+    resp_obj.insert("bodySize".into(), json!(rec.metrics.response_body_wire_bytes));
+
+    // Canonical hash excludes volatile timing fields (WASMS evidence.md).
+    let canonical_for_hash = json!({
+        "request": JsonValue::Object(req_obj.clone()),
+        "response": JsonValue::Object(resp_obj.clone()),
+    });
+    let canonical_str = canonical_json_string(&canonical_for_hash);
+    let hash = format!("sha256:{}", hex::encode(Sha256::digest(canonical_str.as_bytes())));
+
+    let mut full_entry = JsonMap::new();
+    full_entry.insert(
+        "startedDateTime".into(),
+        json!(rec.metrics.timings.started_at_utc.to_rfc3339()),
+    );
+    full_entry.insert(
+        "time".into(),
+        json!(rec.metrics.timings.total.as_secs_f64() * 1000.0),
+    );
+    full_entry.insert("request".into(), JsonValue::Object(req_obj));
+    full_entry.insert("response".into(), JsonValue::Object(resp_obj));
+    full_entry.insert(
+        "timings".into(),
+        json!({
+            "dns": rec.metrics.timings.dns.map(|d| d.as_secs_f64() * 1000.0).unwrap_or(-1.0),
+            "connect": rec.metrics.timings.tcp_connect.map(|d| d.as_secs_f64() * 1000.0).unwrap_or(-1.0),
+            "ssl": rec.metrics.timings.tls_handshake.map(|d| d.as_secs_f64() * 1000.0).unwrap_or(-1.0),
+            "send": rec.metrics.timings.send.as_secs_f64() * 1000.0,
+            "wait": rec.metrics.timings.ttfb.map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0),
+            "receive": rec.metrics.timings.body_read.map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0),
+        }),
+    );
+
+    WasmsHarExchange {
+        hash,
+        entry: JsonValue::Object(full_entry),
+        redactions,
+        source: source.to_string(),
+    }
+}
+
+fn headers_to_har(
+    headers: &[RawHeader],
+    location: &str,
+    redaction: Option<&WasmsRedactionRules>,
+    notes: &mut Vec<RedactionNote>,
+) -> Vec<JsonValue> {
+    headers
+        .iter()
+        .map(|h| {
+            let name = String::from_utf8_lossy(&h.name).into_owned();
+            let lower = name.to_ascii_lowercase();
+            let mut val = h.value_str_lossy().into_owned();
+            if let Some(rules) = redaction {
+                let redact_cookie =
+                    rules.all_cookies && (lower == "cookie" || lower == "set-cookie");
+                let redact_hdr = rules.headers.iter().any(|r| r.eq_ignore_ascii_case(&name));
+                if redact_cookie || redact_hdr {
+                    val = "[REDACTED]".to_string();
+                    notes.push(RedactionNote {
+                        location: location.to_string(),
+                        name: name.clone(),
+                        reason: "redaction rule".into(),
+                    });
+                }
+            }
+            json!({ "name": name, "value": val })
+        })
+        .collect()
+}
+
+/// Deterministic key-sorted JSON serialization (no whitespace) for content-addressed hashing.
+pub fn canonical_json_string(v: &JsonValue) -> String {
+    let mut out = String::new();
+    write_canonical_json(v, &mut out);
+    out
+}
+
+fn write_canonical_json(v: &JsonValue, out: &mut String) {
+    match v {
+        JsonValue::Object(map) => {
+            out.push('{');
+            let sorted: BTreeMap<&String, &JsonValue> = map.iter().collect();
+            for (i, (k, val)) in sorted.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                write_canonical_json(val, out);
+            }
+            out.push('}');
+        }
+        JsonValue::Array(arr) => {
+            out.push('[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        other => {
+            out.push_str(&serde_json::to_string(other).unwrap_or_default());
+        }
+    }
+}
+
+/// HAR 1.2 sink writing one WASMS-compatible JSON exchange per line (or directory).
+pub struct HarSink {
+    writer: StdMutex<BufWriter<std::fs::File>>,
+    redaction: Option<WasmsRedactionRules>,
+    source: String,
+}
+
+impl HarSink {
+    pub fn open(
+        path: impl AsRef<Path>,
+        redaction: Option<WasmsRedactionRules>,
+        source: impl Into<String>,
+    ) -> Result<Self, EngineError> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(EngineError::Io)?;
+        Ok(Self {
+            writer: StdMutex::new(BufWriter::new(file)),
+            redaction,
+            source: source.into(),
+        })
+    }
+}
+
+#[async_trait]
+impl ExchangeSink for HarSink {
+    async fn on_exchange(&self, record: Arc<ExchangeRecord>) -> Result<(), EngineError> {
+        let har = exchange_to_wasms_har(&record, self.redaction.as_ref(), &self.source);
+        let line =
+            serde_json::to_string(&har).map_err(|e| EngineError::Serialization(e.to_string()))?;
+        let mut w = self.writer.lock().unwrap();
+        writeln!(w, "{line}").map_err(EngineError::Io)?;
+        Ok(())
+    }
+
+    async fn flush(&self) -> Result<(), EngineError> {
+        self.writer.lock().unwrap().flush().map_err(EngineError::Io)
+    }
+}
+
+// --- WAL-mode SQLite Sink with Indexed Metrics, Typed Attribution & Checkpointing ---
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ExchangeQueryFilter {
+    pub job_id: Option<String>,
+    pub status_code: Option<u16>,
+    pub interaction_id: Option<String>,
+    pub state_id: Option<String>,
+    pub is_baseline: Option<bool>,
+    pub has_trigger_hits: Option<bool>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExchangeSummaryRow {
+    pub exchange_id: String,
+    pub job_id: Option<String>,
+    pub sequence: u64,
+    pub session_slot: Option<String>,
+    pub interaction_id: Option<String>,
+    pub state_id: Option<String>,
+    pub parameter_name: Option<String>,
+    pub is_baseline: bool,
+    pub status_code: Option<u16>,
+    pub protocol: String,
+    pub ttfb_us: Option<u64>,
+    pub total_us: u64,
+    pub response_body_bytes: u64,
+    pub response_line_count: u64,
+    pub response_word_count: u64,
+    pub body_sha256: String,
+    pub body_simhash: String,
+    pub anomaly_count: u16,
+    pub trigger_hits_json: String,
+    pub error_kind: Option<String>,
+}
+
+/// High-throughput WAL-mode SQLite sink supporting indexed metric queries,
+/// full record retrieval, and job restart checkpoints.
+pub struct SqliteSink {
+    conn: StdMutex<Connection>,
+}
+
+impl SqliteSink {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, EngineError> {
+        let conn = Connection::open(path)
+            .map_err(|e| EngineError::Transport(format!("SQLite open failed: {e}")))?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self, EngineError> {
+        let conn = Connection::open_in_memory()
+            .map_err(|e| EngineError::Transport(format!("SQLite memory open failed: {e}")))?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self, EngineError> {
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+
+            CREATE TABLE IF NOT EXISTS exchanges (
+                exchange_id TEXT PRIMARY KEY,
+                job_id TEXT,
+                batch_id TEXT,
+                sequence INTEGER NOT NULL,
+                session_slot TEXT,
+                interaction_id TEXT,
+                base_observation_id TEXT,
+                state_id TEXT,
+                parameter_name TEXT,
+                test_case_id TEXT,
+                payload_set_id TEXT,
+                payload_index INTEGER,
+                is_baseline INTEGER NOT NULL,
+                status_code INTEGER,
+                protocol TEXT NOT NULL,
+                ttfb_us INTEGER,
+                total_us INTEGER NOT NULL,
+                response_header_bytes INTEGER NOT NULL,
+                response_body_bytes INTEGER NOT NULL,
+                response_line_count INTEGER NOT NULL,
+                response_word_count INTEGER NOT NULL,
+                body_sha256 TEXT NOT NULL,
+                body_simhash TEXT NOT NULL,
+                header_names_hash TEXT NOT NULL,
+                structure_hash TEXT,
+                anomaly_count INTEGER NOT NULL,
+                trigger_hits_json TEXT NOT NULL,
+                error_kind TEXT,
+                record_json TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_exchanges_job_seq ON exchanges(job_id, sequence);
+            CREATE INDEX IF NOT EXISTS idx_exchanges_status ON exchanges(job_id, status_code);
+            CREATE INDEX IF NOT EXISTS idx_exchanges_sha ON exchanges(job_id, body_sha256);
+            CREATE INDEX IF NOT EXISTS idx_exchanges_attr ON exchanges(job_id, interaction_id, state_id);
+
+            CREATE TABLE IF NOT EXISTS job_checkpoints (
+                job_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                state TEXT NOT NULL,
+                completed_seq INTEGER NOT NULL,
+                spec_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            "#,
+        )
+        .map_err(|e| EngineError::Transport(format!("SQLite schema init failed: {e}")))?;
+        Ok(Self {
+            conn: StdMutex::new(conn),
+        })
+    }
+
+    pub fn save_checkpoint(
+        &self,
+        job_id: JobId,
+        name: &str,
+        state: &str,
+        completed_seq: u64,
+        spec_json: &str,
+    ) -> Result<(), EngineError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO job_checkpoints (job_id, name, state, completed_seq, spec_json, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(job_id) DO UPDATE SET
+                state = excluded.state,
+                completed_seq = excluded.completed_seq,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                job_id.prefixed(),
+                name,
+                state,
+                completed_seq as i64,
+                spec_json,
+                chrono::Utc::now().to_rfc3339()
+            ],
+        )
+        .map_err(|e| EngineError::Transport(format!("SQLite checkpoint write failed: {e}")))?;
+        Ok(())
+    }
+
+    pub fn load_checkpoint(&self, job_id: &str) -> Result<Option<(String, u64, String)>, EngineError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT state, completed_seq, spec_json FROM job_checkpoints WHERE job_id = ?1")
+            .map_err(|e| EngineError::Transport(format!("SQLite prepare failed: {e}")))?;
+        let mut rows = stmt
+            .query(params![job_id])
+            .map_err(|e| EngineError::Transport(format!("SQLite query failed: {e}")))?;
+        if let Some(r) = rows
+            .next()
+            .map_err(|e| EngineError::Transport(format!("SQLite row failed: {e}")))?
+        {
+            let state: String = r.get(0).unwrap_or_default();
+            let seq: i64 = r.get(1).unwrap_or(0);
+            let spec: String = r.get(2).unwrap_or_default();
+            return Ok(Some((state, seq as u64, spec)));
+        }
+        Ok(None)
+    }
+
+    pub fn query_summaries(
+        &self,
+        filter: &ExchangeQueryFilter,
+    ) -> Result<Vec<ExchangeSummaryRow>, EngineError> {
+        let conn = self.conn.lock().unwrap();
+        let mut sql = String::from(
+            "SELECT exchange_id, job_id, sequence, session_slot, interaction_id, state_id,
+                    parameter_name, is_baseline, status_code, protocol, ttfb_us, total_us,
+                    response_body_bytes, response_line_count, response_word_count,
+                    body_sha256, body_simhash, anomaly_count, trigger_hits_json, error_kind
+             FROM exchanges WHERE 1=1",
+        );
+        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(j) = &filter.job_id {
+            sql.push_str(" AND job_id = ?");
+            vals.push(rusqlite::types::Value::Text(j.clone()));
+        }
+        if let Some(s) = filter.status_code {
+            sql.push_str(" AND status_code = ?");
+            vals.push(rusqlite::types::Value::Integer(s as i64));
+        }
+        if let Some(i) = &filter.interaction_id {
+            sql.push_str(" AND interaction_id = ?");
+            vals.push(rusqlite::types::Value::Text(i.clone()));
+        }
+        if let Some(st) = &filter.state_id {
+            sql.push_str(" AND state_id = ?");
+            vals.push(rusqlite::types::Value::Text(st.clone()));
+        }
+        if let Some(b) = filter.is_baseline {
+            sql.push_str(" AND is_baseline = ?");
+            vals.push(rusqlite::types::Value::Integer(if b { 1 } else { 0 }));
+        }
+        if filter.has_trigger_hits == Some(true) {
+            sql.push_str(" AND trigger_hits_json != '[]'");
+        }
+        sql.push_str(" ORDER BY sequence ASC");
+        if let Some(lim) = filter.limit {
+            sql.push_str(&format!(" LIMIT {lim}"));
+        }
+        if let Some(off) = filter.offset {
+            sql.push_str(&format!(" OFFSET {off}"));
+        }
+
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| EngineError::Transport(format!("SQLite query prepare failed: {e}")))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                Ok(ExchangeSummaryRow {
+                    exchange_id: r.get(0)?,
+                    job_id: r.get(1)?,
+                    sequence: r.get::<_, i64>(2)? as u64,
+                    session_slot: r.get(3)?,
+                    interaction_id: r.get(4)?,
+                    state_id: r.get(5)?,
+                    parameter_name: r.get(6)?,
+                    is_baseline: r.get::<_, i64>(7)? != 0,
+                    status_code: r.get::<_, Option<i64>>(8)?.map(|v| v as u16),
+                    protocol: r.get(9)?,
+                    ttfb_us: r.get::<_, Option<i64>>(10)?.map(|v| v as u64),
+                    total_us: r.get::<_, i64>(11)? as u64,
+                    response_body_bytes: r.get::<_, i64>(12)? as u64,
+                    response_line_count: r.get::<_, i64>(13)? as u64,
+                    response_word_count: r.get::<_, i64>(14)? as u64,
+                    body_sha256: r.get(15)?,
+                    body_simhash: r.get(16)?,
+                    anomaly_count: r.get::<_, i64>(17)? as u16,
+                    trigger_hits_json: r.get(18)?,
+                    error_kind: r.get(19)?,
+                })
+            })
+            .map_err(|e| EngineError::Transport(format!("SQLite query map failed: {e}")))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| EngineError::Transport(format!("SQLite row error: {e}")))?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_exchange(&self, exchange_id: &str) -> Result<Option<ExchangeRecord>, EngineError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT record_json FROM exchanges WHERE exchange_id = ?1")
+            .map_err(|e| EngineError::Transport(format!("SQLite prepare failed: {e}")))?;
+        let mut rows = stmt
+            .query(params![exchange_id])
+            .map_err(|e| EngineError::Transport(format!("SQLite query failed: {e}")))?;
+        if let Some(r) = rows
+            .next()
+            .map_err(|e| EngineError::Transport(format!("SQLite row error: {e}")))?
+        {
+            let json_str: String = r.get(0).unwrap_or_default();
+            let rec: ExchangeRecord = serde_json::from_str(&json_str)
+                .map_err(|e| EngineError::Serialization(e.to_string()))?;
+            return Ok(Some(rec));
+        }
+        Ok(None)
+    }
+
+    pub fn count_for_job(&self, job_id: &str) -> Result<u64, EngineError> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM exchanges WHERE job_id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| EngineError::Transport(format!("SQLite count failed: {e}")))?;
+        Ok(count as u64)
+    }
+}
+
+#[async_trait]
+impl ExchangeSink for SqliteSink {
+    async fn on_exchange(&self, record: Arc<ExchangeRecord>) -> Result<(), EngineError> {
+        let record_json = serde_json::to_string(&*record)
+            .map_err(|e| EngineError::Serialization(e.to_string()))?;
+        let trigger_hits_json = serde_json::to_string(&record.trigger_hits)
+            .map_err(|e| EngineError::Serialization(e.to_string()))?;
+
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT OR REPLACE INTO exchanges (
+                exchange_id, job_id, batch_id, sequence, session_slot,
+                interaction_id, base_observation_id, state_id, parameter_name,
+                test_case_id, payload_set_id, payload_index, is_baseline,
+                status_code, protocol, ttfb_us, total_us,
+                response_header_bytes, response_body_bytes, response_line_count, response_word_count,
+                body_sha256, body_simhash, header_names_hash, structure_hash,
+                anomaly_count, trigger_hits_json, error_kind, record_json
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20, ?21,
+                ?22, ?23, ?24, ?25,
+                ?26, ?27, ?28, ?29
+            )
+            "#,
+            params![
+                record.exchange_id.prefixed(),
+                record.job_id.map(|j| j.prefixed()),
+                record.batch_id.map(|b| b.prefixed()),
+                record.sequence as i64,
+                record.session_slot.as_deref(),
+                record.attribution.interaction_id.as_deref(),
+                record.attribution.base_observation_id.as_deref(),
+                record.attribution.state_id.as_deref(),
+                record.attribution.parameter_name.as_deref(),
+                record.attribution.test_case_id.as_deref(),
+                record.attribution.payload_set_id.as_deref(),
+                record.attribution.payload_index.map(|i| i as i64),
+                if record.attribution.is_baseline { 1i64 } else { 0i64 },
+                record.metrics.status_code.map(|c| c as i64),
+                record.metrics.protocol.as_str(),
+                record.metrics.timings.ttfb.map(|d| d.as_micros() as i64),
+                record.metrics.timings.total.as_micros() as i64,
+                record.metrics.response_header_bytes as i64,
+                record.metrics.response_body_decoded_bytes as i64,
+                record.metrics.response_line_count as i64,
+                record.metrics.response_word_count as i64,
+                hex::encode(record.metrics.body_sha256),
+                format!("{:#018x}", record.metrics.body_simhash),
+                format!("{:#018x}", record.metrics.header_names_hash),
+                record.metrics.structure_hash.map(|h| format!("{:#018x}", h)),
+                record.metrics.anomaly_count as i64,
+                trigger_hits_json,
+                record.error.as_ref().map(|e| e.kind.as_str()),
+                record_json,
+            ],
+        )
+        .map_err(|e| EngineError::Transport(format!("SQLite insert failed: {e}")))?;
+        Ok(())
+    }
+}
+
+/// Simple in-memory sink useful for unit tests and small embedded scans.
+#[derive(Default)]
+pub struct MemorySink {
+    pub records: StdMutex<Vec<Arc<ExchangeRecord>>>,
+    pub events: StdMutex<Vec<EngineEvent>>,
+}
+
+impl MemorySink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn records_snapshot(&self) -> Vec<Arc<ExchangeRecord>> {
+        self.records.lock().unwrap().clone()
+    }
+
+    pub fn events_snapshot(&self) -> Vec<EngineEvent> {
+        self.events.lock().unwrap().clone()
+    }
+
+    pub fn find_by_id(&self, id: ExchangeId) -> Option<Arc<ExchangeRecord>> {
+        self.records
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.exchange_id == id)
+            .cloned()
+    }
+}
+
+#[async_trait]
+impl ExchangeSink for MemorySink {
+    async fn on_exchange(&self, record: Arc<ExchangeRecord>) -> Result<(), EngineError> {
+        self.records.lock().unwrap().push(record);
+        Ok(())
+    }
+
+    async fn on_event(&self, event: &EngineEvent) -> Result<(), EngineError> {
+        self.events.lock().unwrap().push(event.clone());
+        Ok(())
+    }
+}

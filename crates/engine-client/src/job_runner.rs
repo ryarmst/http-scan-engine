@@ -1,0 +1,1172 @@
+//! Managed Scan Job Runner, `JobHandle`, `ScanContext`, and `ScanProgram` trait.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use chrono::Utc;
+use engine_core::{
+    apply_derived_fields, evaluate_all_criteria, validate_criterion, AppliedPayload, BatchResult,
+    CombinatorMode, ConnectOptions, EngineError, EngineEvent, EvalContext, ExchangeId,
+    ExchangeRecord, JobId, JobSnapshot, JobState, JobSummary, MaterializeContext, PauseReason,
+    PayloadSource, RatePolicy, RequestPlan, SafetyPolicy, ScanJobSpec, ScopeGuardrail,
+    SessionSlotUpdate, SyncStrategy, Target, TemplateTarget, TriggerAction, TriggerHit,
+    TriggerRule, WorkloadSpec,
+};
+use sha2::{Digest, Sha256};
+use tokio::sync::{broadcast, Mutex, Notify, Semaphore};
+
+use crate::batch::RequestBatch;
+use crate::engine::DefaultHttpEngine;
+use crate::flow::{execute_flow_spec, execute_flow_steps};
+use crate::pinned::PinnedConnection;
+use crate::rate::{JobRateLimiter, PayloadStore, RateBudgetManager};
+use crate::safety::{HealthDecision, HealthMonitor};
+use crate::session::{SessionSlotManager, SlotObserveOutcome};
+use crate::sinks::ExchangeSink;
+use crate::HttpEngine;
+
+/// Programmatic scan trait executed inside a managed `ScanContext`.
+#[async_trait]
+pub trait ScanProgram: Send + Sync {
+    async fn run(&self, ctx: ScanContext) -> Result<(), EngineError>;
+}
+
+struct JobControlInner {
+    job_id: JobId,
+    name: String,
+    engine: DefaultHttpEngine,
+    sink: Arc<dyn ExchangeSink>,
+    events_tx: broadcast::Sender<EngineEvent>,
+    rate_limiter: JobRateLimiter,
+    rate_budgets: RateBudgetManager,
+    slots: SessionSlotManager,
+    health: Mutex<HealthMonitor>,
+    guardrail: ScopeGuardrail,
+    triggers: Vec<TriggerRule>,
+    default_derived: Vec<engine_core::DerivedField>,
+    safety_policy: SafetyPolicy,
+
+    state: Mutex<(JobState, Option<PauseReason>)>,
+    pause_notify: Notify,
+    cancelled: AtomicBool,
+    aborted: AtomicBool,
+
+    completed: AtomicU64,
+    total: Option<u64>,
+    failed: AtomicU64,
+    trigger_hits: AtomicU64,
+    sequence: AtomicU64,
+
+    job_vars: Mutex<BTreeMap<String, String>>,
+    named_gates: Mutex<HashMap<String, Vec<RequestPlan>>>,
+}
+
+impl JobControlInner {
+    async fn emit(&self, event: EngineEvent) {
+        let _ = self.events_tx.send(event.clone());
+        let _ = self.sink.on_event(&event).await;
+    }
+
+    async fn set_state(&self, new_state: JobState, reason: Option<PauseReason>) {
+        let detail = reason.as_ref().map(|r| format!("{}: {}", r.source, r.detail));
+        *self.state.lock().await = (new_state, reason);
+        self.emit(EngineEvent::JobLifecycle {
+            job_id: self.job_id,
+            state: new_state,
+            reason: detail,
+            ts: Utc::now(),
+        })
+        .await;
+        if new_state != JobState::Paused {
+            self.pause_notify.notify_waiters();
+        }
+    }
+
+    async fn snapshot(&self) -> JobSnapshot {
+        let (state, pause_reason) = self.state.lock().await.clone();
+        let eff_rps = self.rate_limiter.effective_rps().await;
+        let health = self.health.lock().await.snapshot(eff_rps);
+        let paused_slots = self.slots.paused_slots().await;
+        JobSnapshot {
+            job_id: self.job_id,
+            name: self.name.clone(),
+            state,
+            pause_reason,
+            completed: self.completed.load(Ordering::Relaxed),
+            total: self.total,
+            failed: self.failed.load(Ordering::Relaxed),
+            trigger_hits: self.trigger_hits.load(Ordering::Relaxed),
+            paused_slots,
+            health,
+        }
+    }
+}
+
+/// Unified host execution context shared by declarative workloads, native Rust `ScanProgram`s,
+/// and future sandboxed scripts (`engine-script`).
+#[derive(Clone)]
+pub struct ScanContext {
+    inner: Arc<JobControlInner>,
+}
+
+impl ScanContext {
+    /// Cooperatively wait while the job is paused; returns `Err(ConnectionClosed("cancelled"))`
+    /// if the job was cancelled or aborted.
+    pub async fn checkpoint(&self) -> Result<(), EngineError> {
+        loop {
+            if self.inner.cancelled.load(Ordering::SeqCst) {
+                return Err(EngineError::ConnectionClosed("job cancelled".into()));
+            }
+            if self.inner.aborted.load(Ordering::SeqCst) {
+                return Err(EngineError::ConnectionClosed("job aborted by safety/trigger".into()));
+            }
+            let notified = self.inner.pause_notify.notified();
+            let is_paused = self.inner.state.lock().await.0 == JobState::Paused;
+            if !is_paused {
+                return Ok(());
+            }
+            notified.await;
+        }
+    }
+
+    pub async fn set_job_var(&self, key: String, val: String) {
+        self.inner
+            .job_vars
+            .lock()
+            .await
+            .insert(format!("job.{key}"), val);
+    }
+
+    pub async fn vars_snapshot(&self) -> BTreeMap<String, String> {
+        self.inner.job_vars.lock().await.clone()
+    }
+
+    pub async fn emit_tag(&self, exchange_id: ExchangeId, tag: &str, pin: bool) {
+        self.inner.trigger_hits.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .emit(EngineEvent::TriggerMatched {
+                job_id: self.inner.job_id,
+                exchange_id,
+                rule_id: tag.to_string(),
+                action: if pin {
+                    TriggerAction::PinEvidence
+                } else {
+                    TriggerAction::TagOnly
+                },
+                ts: Utc::now(),
+            })
+            .await;
+    }
+
+    pub async fn pause_slot_or_job(
+        &self,
+        slot_id: Option<String>,
+        reason: String,
+        trigger_id: String,
+    ) {
+        if let Some(sid) = slot_id {
+            if let Some(state_id) = self.inner.slots.pause_slot(&sid, reason.clone()).await {
+                self.inner
+                    .emit(EngineEvent::SlotAuthExpired {
+                        job_id: self.inner.job_id,
+                        slot_id: sid.clone(),
+                        state_id,
+                        reason,
+                        ts: Utc::now(),
+                    })
+                    .await;
+                self.inner.slots.wait_until_active(&sid).await;
+                return;
+            }
+        }
+        self.inner
+            .set_state(JobState::Paused, Some(PauseReason::safety(trigger_id, reason)))
+            .await;
+    }
+
+    pub async fn connect(
+        &self,
+        target: &Target,
+        opts: ConnectOptions,
+    ) -> Result<Box<dyn PinnedConnection>, EngineError> {
+        self.checkpoint().await?;
+        self.inner.engine.connect(target, opts).await
+    }
+
+    pub fn batch(&self, strategy: SyncStrategy) -> Box<dyn RequestBatch> {
+        self.inner.engine.batch(strategy)
+    }
+
+    /// Turbo Intruder-style queuing onto a named gate.
+    pub async fn queue(&self, plan: RequestPlan, gate: &str) -> Result<(), EngineError> {
+        self.checkpoint().await?;
+        let prepared = self
+            .prepare_plan_for_gate(plan, &BTreeMap::new())
+            .await?;
+        self.inner
+            .named_gates
+            .lock()
+            .await
+            .entry(gate.to_string())
+            .or_default()
+            .push(prepared);
+        Ok(())
+    }
+
+    /// Release all requests staged behind `gate` using `strategy`, recording every exchange
+    /// into the job's `ExchangeSink`.
+    pub async fn open_gate(
+        &self,
+        gate: &str,
+        strategy: SyncStrategy,
+    ) -> Result<BatchResult, EngineError> {
+        self.checkpoint().await?;
+        let items = self
+            .inner
+            .named_gates
+            .lock()
+            .await
+            .remove(gate)
+            .unwrap_or_default();
+        let mut batch = self.batch(strategy);
+        for item in items {
+            batch.queue(item);
+        }
+        let result = batch.release().await?;
+        for ex in &result.exchanges {
+            self.record_external_exchange(ex.clone()).await?;
+        }
+        Ok(result)
+    }
+
+    /// Apply SessionSlot placements & DerivedFields to prepare a `RequestPlan` for a gate.
+    pub async fn prepare_plan_for_gate(
+        &self,
+        mut plan: RequestPlan,
+        run_vars: &BTreeMap<String, String>,
+    ) -> Result<RequestPlan, EngineError> {
+        let mut mat_ctx = MaterializeContext::default();
+        for (k, v) in self.inner.job_vars.lock().await.iter() {
+            if let Some(stripped) = k.strip_prefix("job.") {
+                mat_ctx.job_vars.insert(stripped.to_string(), v.clone());
+            }
+        }
+        for (k, v) in run_vars {
+            if let Some(stripped) = k.strip_prefix("run.") {
+                mat_ctx.run_vars.insert(stripped.to_string(), v.clone());
+            }
+        }
+
+        if let Some(slot_id) = plan.options.session_slot.clone() {
+            if self.inner.slots.has_slot(&slot_id) {
+                let (updated, _) = self
+                    .inner
+                    .slots
+                    .apply_slot(&slot_id, plan.request, &mut mat_ctx)
+                    .await?;
+                plan.request = updated;
+            }
+        }
+
+        let mut all_derived = self.inner.default_derived.clone();
+        all_derived.extend(std::mem::take(&mut plan.derived_fields));
+        if !all_derived.is_empty() {
+            plan.request = apply_derived_fields(plan.request, &all_derived, &mat_ctx)?;
+        }
+
+        let url = plan.effective_url();
+        self.inner
+            .guardrail
+            .check_url_and_safety(&url, plan.options.safety_class)?;
+
+        Ok(plan)
+    }
+
+    /// Execute a single request through the full managed pipeline (rate budgets, session slots,
+    /// derived fields, safety guardrail, verify-on-expiry retry, triggers, health monitor, sink).
+    pub async fn send(&self, plan: RequestPlan) -> Result<ExchangeRecord, EngineError> {
+        self.send_with_run_vars(plan, &BTreeMap::new()).await
+    }
+
+    pub async fn send_with_run_vars(
+        &self,
+        plan: RequestPlan,
+        run_vars: &BTreeMap<String, String>,
+    ) -> Result<ExchangeRecord, EngineError> {
+        self.send_with_payloads(plan, Vec::new(), run_vars).await
+    }
+
+    pub(crate) async fn send_with_payloads(
+        &self,
+        base_plan: RequestPlan,
+        applied_payloads: Vec<AppliedPayload>,
+        run_vars: &BTreeMap<String, String>,
+    ) -> Result<ExchangeRecord, EngineError> {
+        let slot_opt = base_plan.options.session_slot.clone();
+        let max_retries = match &slot_opt {
+            Some(sid) if self.inner.slots.has_slot(sid) => {
+                self.inner.slots.max_auth_retries(sid).await
+            }
+            _ => 0,
+        };
+        let mut attempt: u8 = 0;
+
+        loop {
+            self.checkpoint().await?;
+
+            // Wait on engine-wide keyed RateBudgets + per-job RPS pacer.
+            self.inner
+                .rate_budgets
+                .acquire(&base_plan.target.host, slot_opt.as_deref())
+                .await;
+            self.inner.rate_limiter.acquire_pace().await;
+
+            // Deterministic Materialization Pipeline:
+            // 1. SessionSlot placements + cookies + $slot.* vars
+            // 2. DerivedFields (post-insertion HMAC / timestamp / UUID)
+            // 3. Job ScopeGuardrail & SafetyClass check
+            let mut plan = base_plan.clone();
+            let mut mat_ctx = MaterializeContext::default();
+            for (k, v) in self.inner.job_vars.lock().await.iter() {
+                if let Some(s) = k.strip_prefix("job.") {
+                    mat_ctx.job_vars.insert(s.to_string(), v.clone());
+                }
+            }
+            for (k, v) in run_vars {
+                if let Some(s) = k.strip_prefix("run.") {
+                    mat_ctx.run_vars.insert(s.to_string(), v.clone());
+                }
+            }
+
+            let mut slot_gen = 0u64;
+            if let Some(slot_id) = &slot_opt {
+                if self.inner.slots.has_slot(slot_id) {
+                    let (updated, gen) = self
+                        .inner
+                        .slots
+                        .apply_slot(slot_id, plan.request, &mut mat_ctx)
+                        .await?;
+                    plan.request = updated;
+                    slot_gen = gen;
+                }
+            }
+
+            let mut all_derived = self.inner.default_derived.clone();
+            all_derived.extend(std::mem::take(&mut plan.derived_fields));
+            if !all_derived.is_empty() {
+                plan.request = apply_derived_fields(plan.request, &all_derived, &mat_ctx)?;
+            }
+
+            let url = plan.effective_url();
+            self.inner
+                .guardrail
+                .check_url_and_safety(&url, plan.options.safety_class)?;
+
+            let baseline_key = plan
+                .options
+                .baseline_key
+                .clone()
+                .or_else(|| plan.attribution.interaction_id.clone())
+                .unwrap_or_else(|| {
+                    let m = plan
+                        .request
+                        .method_bytes()
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_else(|| "REQ".into());
+                    format!("{}:{}", m, plan.target.origin_url())
+                });
+            let expected_delay = plan.options.expected_delay;
+            let exclude_from_drift = plan.options.exclude_from_drift;
+
+            // Execute on wire!
+            let send_res = self.inner.engine.send(plan.clone()).await;
+
+            match send_res {
+                Err(err) => {
+                    self.inner.failed.fetch_add(1, Ordering::Relaxed);
+                    let decision = self.inner.health.lock().await.record_transport_error();
+                    self.apply_health_decision(decision).await;
+                    return Err(err);
+                }
+                Ok(mut rec) => {
+                    // Check SessionSlot expiry + single-flight verification BEFORE recording.
+                    if let (Some(slot_id), Some(resp)) = (&slot_opt, &rec.response) {
+                        if self.inner.slots.has_slot(slot_id) {
+                            match self
+                                .inner
+                                .slots
+                                .observe_response(
+                                    slot_id,
+                                    slot_gen,
+                                    resp,
+                                    &rec.metrics,
+                                    &self.inner.engine,
+                                )
+                                .await?
+                            {
+                                SlotObserveOutcome::Ok => {}
+                                SlotObserveOutcome::ExpiredRetry {
+                                    reason,
+                                    newly_paused,
+                                    state_id,
+                                } => {
+                                    if newly_paused {
+                                        self.inner
+                                            .emit(EngineEvent::SlotAuthExpired {
+                                                job_id: self.inner.job_id,
+                                                slot_id: slot_id.clone(),
+                                                state_id,
+                                                reason,
+                                                ts: Utc::now(),
+                                            })
+                                            .await;
+                                    }
+                                    if attempt < max_retries {
+                                        attempt += 1;
+                                        // Hold & retry once the slot is refreshed and resumed!
+                                        self.inner.slots.wait_until_active(slot_id).await;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Populate job metadata & sequence.
+                    rec.job_id = Some(self.inner.job_id);
+                    rec.sequence = self.inner.sequence.fetch_add(1, Ordering::Relaxed);
+                    rec.applied_payloads = applied_payloads;
+
+                    // Evaluate inline TriggerRules (unified WASMS Criteria).
+                    if let Some(resp) = &rec.response {
+                        let empty_vars = BTreeMap::new();
+                        let eval_ctx = EvalContext {
+                            response: Some(resp),
+                            metrics: &rec.metrics,
+                            vars: &empty_vars,
+                        };
+                        for rule in &self.inner.triggers {
+                            if evaluate_all_criteria(&rule.criteria, &eval_ctx).unwrap_or(false) {
+                                self.inner.trigger_hits.fetch_add(1, Ordering::Relaxed);
+                                rec.trigger_hits.push(TriggerHit {
+                                    rule_id: rule.id.clone(),
+                                    action: format!("{:?}", rule.action),
+                                    detail: None,
+                                });
+                                self.inner
+                                    .emit(EngineEvent::TriggerMatched {
+                                        job_id: self.inner.job_id,
+                                        exchange_id: rec.exchange_id,
+                                        rule_id: rule.id.clone(),
+                                        action: rule.action,
+                                        ts: Utc::now(),
+                                    })
+                                    .await;
+                                match rule.action {
+                                    TriggerAction::TagOnly | TriggerAction::PinEvidence => {}
+                                    TriggerAction::Throttle => {
+                                        let _ = self
+                                            .inner
+                                            .rate_limiter
+                                            .throttle(
+                                                self.inner.safety_policy.throttle_backoff_factor,
+                                                self.inner.safety_policy.min_rps_floor,
+                                            )
+                                            .await;
+                                    }
+                                    TriggerAction::Pause => {
+                                        self.inner
+                                            .set_state(
+                                                JobState::Paused,
+                                                Some(PauseReason::safety(
+                                                    &rule.id,
+                                                    "inline trigger rule paused job",
+                                                )),
+                                            )
+                                            .await;
+                                    }
+                                    TriggerAction::Abort => {
+                                        self.inner.aborted.store(true, Ordering::SeqCst);
+                                        self.inner
+                                            .set_state(
+                                                JobState::Aborted,
+                                                Some(PauseReason::safety(
+                                                    &rule.id,
+                                                    "inline trigger rule aborted job",
+                                                )),
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Update Safe-Scan Health Monitor.
+                        let decision = self.inner.health.lock().await.record_response(
+                            &baseline_key,
+                            resp,
+                            &rec.metrics,
+                            expected_delay,
+                            exclude_from_drift,
+                        );
+                        self.apply_health_decision(decision).await;
+                    }
+
+                    self.inner.completed.fetch_add(1, Ordering::Relaxed);
+                    self.inner.sink.on_exchange(Arc::new(rec.clone())).await?;
+                    return Ok(rec);
+                }
+            }
+        }
+    }
+
+    pub async fn record_external_exchange(&self, mut rec: ExchangeRecord) -> Result<(), EngineError> {
+        rec.job_id = Some(self.inner.job_id);
+        rec.sequence = self.inner.sequence.fetch_add(1, Ordering::Relaxed);
+        self.inner.completed.fetch_add(1, Ordering::Relaxed);
+        self.inner.sink.on_exchange(Arc::new(rec)).await
+    }
+
+    async fn apply_health_decision(&self, decision: HealthDecision) {
+        match decision {
+            HealthDecision::Continue => {}
+            HealthDecision::Cooldown {
+                duration,
+                rule,
+                detail,
+            } => {
+                let eff_rps = self
+                    .inner
+                    .rate_limiter
+                    .throttle(
+                        self.inner.safety_policy.throttle_backoff_factor,
+                        self.inner.safety_policy.min_rps_floor,
+                    )
+                    .await;
+                let health = self.inner.health.lock().await.snapshot(eff_rps);
+                self.inner
+                    .emit(EngineEvent::SafetyAlert {
+                        job_id: self.inner.job_id,
+                        rule,
+                        action_taken: "throttled".into(),
+                        detail,
+                        health,
+                        ts: Utc::now(),
+                    })
+                    .await;
+                tokio::time::sleep(duration).await;
+            }
+            HealthDecision::Throttle { rule, detail } => {
+                let eff_rps = self
+                    .inner
+                    .rate_limiter
+                    .throttle(
+                        self.inner.safety_policy.throttle_backoff_factor,
+                        self.inner.safety_policy.min_rps_floor,
+                    )
+                    .await;
+                let health = self.inner.health.lock().await.snapshot(eff_rps);
+                self.inner
+                    .emit(EngineEvent::SafetyAlert {
+                        job_id: self.inner.job_id,
+                        rule,
+                        action_taken: "throttled".into(),
+                        detail,
+                        health,
+                        ts: Utc::now(),
+                    })
+                    .await;
+            }
+            HealthDecision::Pause { rule, detail } => {
+                let eff_rps = self.inner.rate_limiter.effective_rps().await;
+                let health = self.inner.health.lock().await.snapshot(eff_rps);
+                self.inner
+                    .emit(EngineEvent::SafetyAlert {
+                        job_id: self.inner.job_id,
+                        rule: rule.clone(),
+                        action_taken: "paused".into(),
+                        detail: detail.clone(),
+                        health,
+                        ts: Utc::now(),
+                    })
+                    .await;
+                self.inner
+                    .set_state(JobState::Paused, Some(PauseReason::safety(rule, detail)))
+                    .await;
+            }
+        }
+    }
+}
+
+/// Real-time control handle for a running or paused scan job.
+pub struct JobHandle {
+    inner: Arc<JobControlInner>,
+    join: tokio::task::JoinHandle<Result<JobSummary, EngineError>>,
+}
+
+impl JobHandle {
+    pub fn id(&self) -> JobId {
+        self.inner.job_id
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
+        self.inner.events_tx.subscribe()
+    }
+
+    pub async fn status(&self) -> JobSnapshot {
+        self.inner.snapshot().await
+    }
+
+    pub async fn pause(&self, reason: PauseReason) -> Result<(), EngineError> {
+        self.inner.set_state(JobState::Paused, Some(reason)).await;
+        Ok(())
+    }
+
+    pub async fn resume(&self) -> Result<(), EngineError> {
+        self.inner.health.lock().await.reset_after_resume();
+        self.inner.set_state(JobState::Running, None).await;
+        Ok(())
+    }
+
+    pub async fn update_rate(&self, rate: RatePolicy) -> Result<(), EngineError> {
+        self.inner.rate_limiter.update_policy(rate).await;
+        Ok(())
+    }
+
+    pub async fn update_session_slot(
+        &self,
+        slot_id: &str,
+        update: SessionSlotUpdate,
+        auto_resume_slot: bool,
+    ) -> Result<(), EngineError> {
+        self.inner
+            .slots
+            .update_slot(slot_id, update, auto_resume_slot)
+            .await?;
+        if auto_resume_slot {
+            self.inner
+                .emit(EngineEvent::SlotResumed {
+                    job_id: self.inner.job_id,
+                    slot_id: slot_id.to_string(),
+                    ts: Utc::now(),
+                })
+                .await;
+        }
+        Ok(())
+    }
+
+    pub async fn cancel(&self) -> Result<(), EngineError> {
+        self.inner.cancelled.store(true, Ordering::SeqCst);
+        self.inner.slots.unblock_all_for_cancel().await;
+        self.inner
+            .set_state(
+                JobState::Cancelled,
+                Some(PauseReason::operator("cancelled by caller")),
+            )
+            .await;
+        Ok(())
+    }
+
+    pub async fn wait(self) -> Result<JobSummary, EngineError> {
+        self.join
+            .await
+            .map_err(|e| EngineError::Batch(format!("job task panicked: {e}")))?
+    }
+}
+
+/// Validate all criteria in a `ScanJobSpec` upfront (fail-fast).
+fn validate_job_spec(spec: &ScanJobSpec) -> Result<(), EngineError> {
+    for trig in &spec.triggers {
+        for c in &trig.criteria {
+            validate_criterion(c)?;
+        }
+    }
+    for slot in &spec.session_slots {
+        for c in &slot.suspect_expired {
+            validate_criterion(c)?;
+        }
+        if let Some(v) = &slot.verify_session {
+            for c in &v.valid_criteria {
+                validate_criterion(c)?;
+            }
+        }
+    }
+    if let WorkloadSpec::Flow(flow) = &spec.workload {
+        for step in flow.steps.iter().chain(flow.teardown.iter()) {
+            for tr in &step.transitions {
+                for c in &tr.when {
+                    validate_criterion(c)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_payload_sets(
+    spec: &ScanJobSpec,
+    store: &PayloadStore,
+) -> Result<BTreeMap<String, Vec<String>>, EngineError> {
+    let mut out = BTreeMap::new();
+    for (name, src) in &spec.payload_sets {
+        let items = match src {
+            PayloadSource::Inline { items, .. } => items.clone(),
+            PayloadSource::ContentAddressed { sha256 } => {
+                let arc = store.get(sha256).await.ok_or_else(|| {
+                    EngineError::InvalidTarget(format!(
+                        "content-addressed payload set '{sha256}' not found in PayloadStore"
+                    ))
+                })?;
+                (*arc).clone()
+            }
+            PayloadSource::IntRange { start, end, step } => {
+                let s = (*step).max(1);
+                let mut v = Vec::new();
+                let mut cur = *start;
+                while cur <= *end {
+                    v.push(cur.to_string());
+                    cur = cur.saturating_add(s);
+                }
+                v
+            }
+        };
+        out.insert(name.clone(), items);
+    }
+    Ok(out)
+}
+
+/// Spawn a declarative `ScanJobSpec` asynchronously and return its `JobHandle`.
+pub async fn spawn_scan_job(
+    engine: DefaultHttpEngine,
+    rate_budgets: RateBudgetManager,
+    payload_store: PayloadStore,
+    spec: ScanJobSpec,
+    sink: Arc<dyn ExchangeSink>,
+) -> Result<JobHandle, EngineError> {
+    validate_job_spec(&spec)?;
+    let resolved_payloads = resolve_payload_sets(&spec, &payload_store).await?;
+
+    let guardrail = ScopeGuardrail::new(
+        &spec.safety.scope_allowlist,
+        &spec.safety.scope_excludes,
+        spec.safety.max_safety_class,
+    )?;
+
+    let job_id = spec.job_id.unwrap_or_else(JobId::new);
+    let (events_tx, _) = broadcast::channel(512);
+
+    let inner = Arc::new(JobControlInner {
+        job_id,
+        name: spec.name.clone(),
+        engine,
+        sink: sink.clone(),
+        events_tx,
+        rate_limiter: JobRateLimiter::new(spec.rate.clone()),
+        rate_budgets,
+        slots: SessionSlotManager::new(spec.session_slots.clone()),
+        health: Mutex::new(HealthMonitor::new(spec.safety.clone())),
+        guardrail,
+        triggers: spec.triggers.clone(),
+        default_derived: spec.execution.default_derived_fields.clone(),
+        safety_policy: spec.safety.clone(),
+        state: Mutex::new((JobState::Running, None)),
+        pause_notify: Notify::new(),
+        cancelled: AtomicBool::new(false),
+        aborted: AtomicBool::new(false),
+        completed: AtomicU64::new(0),
+        total: None,
+        failed: AtomicU64::new(0),
+        trigger_hits: AtomicU64::new(0),
+        sequence: AtomicU64::new(0),
+        job_vars: Mutex::new(BTreeMap::new()),
+        named_gates: Mutex::new(HashMap::new()),
+    });
+
+    let ctx = ScanContext {
+        inner: inner.clone(),
+    };
+    let inner_task = inner.clone();
+
+    let join = tokio::spawn(async move {
+        let start = Instant::now();
+        inner_task.set_state(JobState::Running, None).await;
+
+        let run_result = match &spec.workload {
+            WorkloadSpec::Requests { items } => {
+                run_concurrent_plans(&ctx, items.iter().cloned().map(|p| (p, Vec::new())).collect()).await
+            }
+            WorkloadSpec::Templated {
+                base,
+                insertion_points,
+                payload_set_refs,
+                attack_mode,
+                baseline,
+            } => {
+                let target = TemplateTarget {
+                    base: base.clone(),
+                    insertion_points: insertion_points.clone(),
+                    payload_set_refs: payload_set_refs.clone(),
+                    attack_mode: *attack_mode,
+                };
+                let plans = expand_targets(&[target], &resolved_payloads, baseline.as_ref())?;
+                run_concurrent_plans(&ctx, plans).await
+            }
+            WorkloadSpec::MultiTemplated { targets, baseline } => {
+                let plans = expand_targets(targets, &resolved_payloads, baseline.as_ref())?;
+                run_concurrent_plans(&ctx, plans).await
+            }
+            WorkloadSpec::Batched {
+                strategy,
+                rounds,
+                round_delay,
+                setup,
+                items,
+                teardown,
+            } => {
+                for r in 0..(*rounds).max(1) {
+                    ctx.checkpoint().await?;
+                    if r > 0 && !round_delay.is_zero() {
+                        tokio::time::sleep(*round_delay).await;
+                    }
+                    if !setup.is_empty() {
+                        let _ = execute_flow_steps(
+                            &ctx,
+                            setup,
+                            &[],
+                            engine_core::CookieJarMode::UseSessionSlot,
+                            setup.len().max(8),
+                            &format!("round-{r}-setup"),
+                            &BTreeMap::new(),
+                            &BTreeMap::new(),
+                            false,
+                        )
+                        .await?;
+                    }
+                    let mut gate = ctx.batch(strategy.clone());
+                    for item in items {
+                        let prepared = ctx
+                            .prepare_plan_for_gate(item.clone(), &BTreeMap::new())
+                            .await?;
+                        gate.queue(prepared);
+                    }
+                    let res = gate.release().await?;
+                    for ex in res.exchanges {
+                        ctx.record_external_exchange(ex).await?;
+                    }
+                    if !teardown.is_empty() {
+                        let _ = execute_flow_steps(
+                            &ctx,
+                            teardown,
+                            &[],
+                            engine_core::CookieJarMode::UseSessionSlot,
+                            teardown.len().max(8),
+                            &format!("round-{r}-teardown"),
+                            &BTreeMap::new(),
+                            &BTreeMap::new(),
+                            false,
+                        )
+                        .await?;
+                    }
+                }
+                Ok(())
+            }
+            WorkloadSpec::Flow(flow_spec) => {
+                execute_flow_spec(&ctx, flow_spec, &resolved_payloads).await
+            }
+        };
+
+        let _ = inner_task.sink.flush().await;
+        let final_state = if inner_task.cancelled.load(Ordering::SeqCst) {
+            JobState::Cancelled
+        } else if inner_task.aborted.load(Ordering::SeqCst) {
+            JobState::Aborted
+        } else {
+            JobState::Completed
+        };
+        inner_task.set_state(final_state, None).await;
+
+        if let Err(e) = run_result {
+            if !inner_task.cancelled.load(Ordering::SeqCst)
+                && !inner_task.aborted.load(Ordering::SeqCst)
+            {
+                return Err(e);
+            }
+        }
+
+        Ok(JobSummary {
+            job_id: inner_task.job_id,
+            name: inner_task.name.clone(),
+            final_state,
+            completed: inner_task.completed.load(Ordering::Relaxed),
+            failed: inner_task.failed.load(Ordering::Relaxed),
+            trigger_hits: inner_task.trigger_hits.load(Ordering::Relaxed),
+            duration: start.elapsed(),
+        })
+    });
+
+    Ok(JobHandle { inner, join })
+}
+
+/// Spawn a native Rust `ScanProgram` inside a managed `ScanContext`.
+pub async fn spawn_scan_program(
+    engine: DefaultHttpEngine,
+    rate_budgets: RateBudgetManager,
+    name: impl Into<String>,
+    rate: RatePolicy,
+    safety: SafetyPolicy,
+    session_slots: Vec<engine_core::SessionSlotSpec>,
+    program: Arc<dyn ScanProgram>,
+    sink: Arc<dyn ExchangeSink>,
+) -> Result<JobHandle, EngineError> {
+    let guardrail = ScopeGuardrail::new(
+        &safety.scope_allowlist,
+        &safety.scope_excludes,
+        safety.max_safety_class,
+    )?;
+    let job_id = JobId::new();
+    let (events_tx, _) = broadcast::channel(512);
+    let inner = Arc::new(JobControlInner {
+        job_id,
+        name: name.into(),
+        engine,
+        sink,
+        events_tx,
+        rate_limiter: JobRateLimiter::new(rate),
+        rate_budgets,
+        slots: SessionSlotManager::new(session_slots),
+        health: Mutex::new(HealthMonitor::new(safety.clone())),
+        guardrail,
+        triggers: Vec::new(),
+        default_derived: Vec::new(),
+        safety_policy: safety,
+        state: Mutex::new((JobState::Running, None)),
+        pause_notify: Notify::new(),
+        cancelled: AtomicBool::new(false),
+        aborted: AtomicBool::new(false),
+        completed: AtomicU64::new(0),
+        total: None,
+        failed: AtomicU64::new(0),
+        trigger_hits: AtomicU64::new(0),
+        sequence: AtomicU64::new(0),
+        job_vars: Mutex::new(BTreeMap::new()),
+        named_gates: Mutex::new(HashMap::new()),
+    });
+
+    let ctx = ScanContext {
+        inner: inner.clone(),
+    };
+    let inner_task = inner.clone();
+
+    let join = tokio::spawn(async move {
+        let start = Instant::now();
+        inner_task.set_state(JobState::Running, None).await;
+        let res = program.run(ctx).await;
+        let _ = inner_task.sink.flush().await;
+
+        let final_state = if inner_task.cancelled.load(Ordering::SeqCst) {
+            JobState::Cancelled
+        } else if inner_task.aborted.load(Ordering::SeqCst) {
+            JobState::Aborted
+        } else {
+            JobState::Completed
+        };
+        inner_task.set_state(final_state, None).await;
+
+        if let Err(e) = res {
+            if !inner_task.cancelled.load(Ordering::SeqCst)
+                && !inner_task.aborted.load(Ordering::SeqCst)
+            {
+                return Err(e);
+            }
+        }
+
+        Ok(JobSummary {
+            job_id: inner_task.job_id,
+            name: inner_task.name.clone(),
+            final_state,
+            completed: inner_task.completed.load(Ordering::Relaxed),
+            failed: inner_task.failed.load(Ordering::Relaxed),
+            trigger_hits: inner_task.trigger_hits.load(Ordering::Relaxed),
+            duration: start.elapsed(),
+        })
+    });
+
+    Ok(JobHandle { inner, join })
+}
+
+async fn run_concurrent_plans(
+    ctx: &ScanContext,
+    plans: Vec<(RequestPlan, Vec<AppliedPayload>)>,
+) -> Result<(), EngineError> {
+    let max_conc = ctx.inner.rate_limiter.max_concurrency().await;
+    let sem = Arc::new(Semaphore::new(max_conc));
+    let mut handles = Vec::new();
+
+    for (plan, applied) in plans {
+        ctx.checkpoint().await?;
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let ctx_c = ctx.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            let _ = ctx_c
+                .send_with_payloads(plan, applied, &BTreeMap::new())
+                .await;
+        }));
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+    Ok(())
+}
+
+/// Expand one or more `TemplateTarget`s with `CombinatorMode` and optional `BaselinePolicy`.
+fn expand_targets(
+    targets: &[TemplateTarget],
+    payload_sets: &BTreeMap<String, Vec<String>>,
+    baseline: Option<&engine_core::BaselinePolicy>,
+) -> Result<Vec<(RequestPlan, Vec<AppliedPayload>)>, EngineError> {
+    let mut out = Vec::new();
+
+    for t in targets {
+        if let Some(bp) = baseline {
+            for _ in 0..bp.initial_samples {
+                let mut base_plan = t.base.clone();
+                base_plan.attribution.is_baseline = true;
+                out.push((base_plan, Vec::new()));
+            }
+        }
+
+        let sets: Vec<(&str, &Vec<String>)> = t
+            .payload_set_refs
+            .iter()
+            .map(|r| {
+                payload_sets
+                    .get(r)
+                    .map(|v| (r.as_str(), v))
+                    .ok_or_else(|| {
+                        EngineError::InvalidTarget(format!("payload_set_ref '{r}' not found"))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut mutated_count = 0usize;
+        let push_mutated =
+            |out: &mut Vec<(RequestPlan, Vec<AppliedPayload>)>,
+             mutated_count: &mut usize,
+             assignments: Vec<(usize, &str, usize, &String)>|
+             -> Result<(), EngineError> {
+                if let Some(bp) = baseline {
+                    if let Some(every_n) = bp.every_n_requests {
+                        if every_n > 0 && *mutated_count > 0 && (*mutated_count % every_n == 0) {
+                            let mut base_plan = t.base.clone();
+                            base_plan.attribution.is_baseline = true;
+                            out.push((base_plan, Vec::new()));
+                        }
+                    }
+                }
+                let mut plan = t.base.clone();
+                let mut applied = Vec::with_capacity(assignments.len());
+                for (ip_idx, set_ref, p_idx, payload) in &assignments {
+                    let ip = &t.insertion_points[*ip_idx];
+                    plan.request = plan
+                        .request
+                        .apply_insertions(&[(ip, payload.as_bytes())])?;
+                    if plan.attribution.parameter_name.is_none() {
+                        plan.attribution.parameter_name =
+                            ip.parameter_name.clone().or_else(|| Some(ip.id.clone()));
+                    }
+                    plan.attribution.payload_set_id = Some((*set_ref).to_string());
+                    plan.attribution.payload_index = Some(*p_idx as u64);
+                    plan.attribution.payload_hash = Some(format!(
+                        "sha256:{}",
+                        hex::encode(Sha256::digest(payload.as_bytes()))
+                    ));
+                    applied.push(AppliedPayload {
+                        insertion_point_id: ip.id.clone(),
+                        payload: Bytes::copy_from_slice(payload.as_bytes()),
+                    });
+                }
+                *mutated_count += 1;
+                out.push((plan, applied));
+                Ok(())
+            };
+
+        match t.attack_mode {
+            CombinatorMode::Sniper => {
+                let Some((set_ref, list)) = sets.first() else {
+                    continue;
+                };
+                for ip_idx in 0..t.insertion_points.len() {
+                    for (p_idx, payload) in list.iter().enumerate() {
+                        push_mutated(
+                            &mut out,
+                            &mut mutated_count,
+                            vec![(ip_idx, *set_ref, p_idx, payload)],
+                        )?;
+                    }
+                }
+            }
+            CombinatorMode::BatteringRam => {
+                let Some((set_ref, list)) = sets.first() else {
+                    continue;
+                };
+                for (p_idx, payload) in list.iter().enumerate() {
+                    let all: Vec<_> = (0..t.insertion_points.len())
+                        .map(|ip_idx| (ip_idx, *set_ref, p_idx, payload))
+                        .collect();
+                    push_mutated(&mut out, &mut mutated_count, all)?;
+                }
+            }
+            CombinatorMode::Pitchfork => {
+                let min_len = sets.iter().map(|(_, s)| s.len()).min().unwrap_or(0);
+                let count = t.insertion_points.len().min(sets.len());
+                for row in 0..min_len {
+                    let mut assigns = Vec::with_capacity(count);
+                    for ip_idx in 0..count {
+                        let (set_ref, list) = sets[ip_idx];
+                        assigns.push((ip_idx, set_ref, row, &list[row]));
+                    }
+                    push_mutated(&mut out, &mut mutated_count, assigns)?;
+                }
+            }
+            CombinatorMode::ClusterBomb => {
+                let count = t.insertion_points.len().min(sets.len());
+                if count == 0 {
+                    continue;
+                }
+                let mut indices = vec![0usize; count];
+                if sets[..count].iter().any(|(_, s)| s.is_empty()) {
+                    continue;
+                }
+                loop {
+                    let assigns: Vec<_> = (0..count)
+                        .map(|i| (i, sets[i].0, indices[i], &sets[i].1[indices[i]]))
+                        .collect();
+                    push_mutated(&mut out, &mut mutated_count, assigns)?;
+
+                    let mut carry = true;
+                    for i in (0..count).rev() {
+                        if carry {
+                            indices[i] += 1;
+                            if indices[i] >= sets[i].1.len() {
+                                indices[i] = 0;
+                            } else {
+                                carry = false;
+                            }
+                        }
+                    }
+                    if carry {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}

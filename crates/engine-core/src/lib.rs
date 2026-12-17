@@ -1,15 +1,31 @@
 //! Core wire types, chained insertion points, derived-value pipeline, metrics, and shared contracts.
 
 pub mod body;
+pub mod criteria;
 pub mod derived;
 pub mod error;
 pub mod insertion;
+pub mod job;
 pub mod metrics;
 pub mod options;
 pub mod types;
 pub mod wire;
 
 pub use body::{BodyCollector, CollectedBody};
+pub use criteria::{
+    eval_simple_xpath, evaluate_all_criteria, evaluate_criterion, extract_jsonpath,
+    find_xml_element_inner_span, find_xml_element_text, validate_criterion, EvalContext,
+};
+pub use job::{
+    BaselinePolicy, CircuitState, CombinatorMode, CookieJarMode, EngineEvent, ExecutionPolicy,
+    ExtractSource, ExtractTarget, Extractor, FlowSpec, FlowStep, HashAlg, HealthSnapshot,
+    JobSnapshot, JobState, JobSummary, LatencyDriftRule, LatencyStat, MetricField,
+    PayloadIterationSpec, PayloadSource, PauseReason, RateBudget, RateBudgetKey, RatePolicy,
+    RunOutcome, SafetyPolicy, ScanJobSpec, SessionPlacement, SessionSlotSpec, SessionSlotUpdate,
+    SessionVerifyCheck, SlotConnectionAffinity, StepAction, StepBinding, TemplateTarget,
+    TemplatedStepRequest, TransitionAction, TransitionRule, TriggerAction, TriggerRule,
+    ValueTransform, VarScope, WorkloadSpec, SCAN_IR_VERSION,
+};
 
 pub use derived::{
     apply_derived_fields, DerivedField, DerivedFunction, DigestFormat, MaterializeContext,
@@ -207,5 +223,108 @@ mod tests {
             guard.check_url_and_safety("https://api.example.test/v1/orders", SafetyClass::Destructive),
             Err(EngineError::SafetyClassExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn unified_wasms_criteria_simple_regex_jsonpath_xpath() {
+        let gql_resp = WireResponse {
+            protocol: Protocol::Http2,
+            status_code: Some(200),
+            raw_status_line: Bytes::from_static(b"HTTP/2 200"),
+            headers: vec![RawHeader::new("content-type", "application/json")],
+            body: Bytes::from_static(br#"{"errors":[{"extensions":{"code":"FORBIDDEN"}}]}"#),
+            trailers: Vec::new(),
+            raw_wire: None,
+            anomalies: Vec::new(),
+        };
+        let mut metrics = ExchangeMetrics::default();
+        metrics.status_code = Some(200);
+        let vars = std::collections::BTreeMap::new();
+        let ctx = EvalContext {
+            response: Some(&gql_resp),
+            metrics: &metrics,
+            vars: &vars,
+        };
+
+        let c_simple = Criterion {
+            kind: CriterionKind::Simple,
+            context: None,
+            condition: "$statusCode == 200 && $metrics.body_bytes >= 0".into(),
+        };
+        let c_jp = Criterion {
+            kind: CriterionKind::JsonPath,
+            context: Some("$response.body".into()),
+            condition: "$.errors[0].extensions.code == 'FORBIDDEN'".into(),
+        };
+        validate_criterion(&c_simple).unwrap();
+        validate_criterion(&c_jp).unwrap();
+        assert!(evaluate_all_criteria(&[c_simple, c_jp], &ctx).unwrap());
+
+        // SOAP XPath check
+        let soap_resp = WireResponse {
+            protocol: Protocol::Http1_1,
+            status_code: Some(500),
+            raw_status_line: Bytes::from_static(b"HTTP/1.1 500"),
+            headers: Vec::new(),
+            body: Bytes::from_static(
+                b"<soap:Envelope><soap:Body><soap:Fault><faultcode>soap:Client</faultcode></soap:Fault></soap:Body></soap:Envelope>",
+            ),
+            trailers: Vec::new(),
+            raw_wire: None,
+            anomalies: Vec::new(),
+        };
+        let soap_ctx = EvalContext {
+            response: Some(&soap_resp),
+            metrics: &metrics,
+            vars: &vars,
+        };
+        let c_xpath = Criterion {
+            kind: CriterionKind::XPath,
+            context: Some("$response.body".into()),
+            condition: "//*[local-name()='faultcode'] = 'soap:Client'".into(),
+        };
+        assert!(evaluate_criterion(&c_xpath, &soap_ctx).unwrap());
+
+        // Invalid criterion fails fast at validation time.
+        let bad = Criterion {
+            kind: CriterionKind::Simple,
+            context: None,
+            condition: "$statusCode ==".into(),
+        };
+        assert!(validate_criterion(&bad).is_err());
+    }
+
+    #[test]
+    fn xml_and_graphql_inline_insertion_locators() {
+        let soap = WireRequest::post("/ws/Billing").with_body(
+            "<soap:Envelope><soap:Body><ns:GetInvoice><ns:invoiceNumber>INV-1</ns:invoiceNumber></ns:GetInvoice></soap:Body></soap:Envelope>",
+        );
+        let xml_ip = InsertionPoint::simple(
+            "inv",
+            LocatorStep::XmlElementPath {
+                path: "Envelope/Body/GetInvoice/invoiceNumber".into(),
+            },
+        );
+        let mutated_soap = soap.apply_insertions(&[(&xml_ip, b"INV-999")]).unwrap();
+        if let WireRequest::Structured { body, .. } = mutated_soap {
+            assert!(std::str::from_utf8(&body)
+                .unwrap()
+                .contains("<ns:invoiceNumber>INV-999</ns:invoiceNumber>"));
+        }
+
+        let gql = WireRequest::post("/graphql")
+            .with_body(r#"{"query":"query { order(id: 42) { total } }"}"#);
+        let gql_ip = InsertionPoint::simple(
+            "id",
+            LocatorStep::GraphQlInlineArg {
+                path: "order.id".into(),
+            },
+        );
+        let mutated_gql = gql.apply_insertions(&[(&gql_ip, b"999")]).unwrap();
+        if let WireRequest::Structured { body, .. } = mutated_gql {
+            assert!(std::str::from_utf8(&body)
+                .unwrap()
+                .contains("order(id: 999)"));
+        }
     }
 }

@@ -6,7 +6,8 @@ use async_trait::async_trait;
 use engine_core::{
     apply_derived_fields, ConnectOptions, ConnectionId, ConnectionMetadata, EngineError,
     ExchangeId, ExchangeRecord, Http2Profile, MaterializeContext, Protocol, ProtocolPreference,
-    RedirectPolicy, RequestPlan, ScopeGuardrail, SyncStrategy, Target, WireRequest,
+    RateBudget, RatePolicy, RedirectPolicy, RequestPlan, SafetyPolicy, ScanJobSpec,
+    ScopeGuardrail, SessionSlotSpec, SyncStrategy, Target, WireRequest,
 };
 use engine_h1::{ConnTimings, H1Connection};
 use engine_h2::{H2ConnTimings, H2Connection};
@@ -14,8 +15,11 @@ use engine_transport::{RustlsConnector, TlsConnector, TransportConnector};
 
 use crate::batch::{DefaultRequestBatch, RequestBatch};
 use crate::hooks::{EngineHook, RequestContext, WireDirection};
+use crate::job_runner::{spawn_scan_job, spawn_scan_program, JobHandle, ScanProgram};
 use crate::pinned::{H1PinnedConnection, H2PinnedConnection, PinnedConnection};
 use crate::pool::{ConnectionPool, PoolKey, PooledStream};
+use crate::rate::{PayloadStore, RateBudgetManager};
+use crate::sinks::ExchangeSink;
 
 /// Primary execution interface for the HTTP engine.
 #[async_trait]
@@ -34,6 +38,22 @@ pub trait HttpEngine: Send + Sync {
     ) -> Result<Box<dyn PinnedConnection>, EngineError>;
 
     fn batch(&self, strategy: SyncStrategy) -> Box<dyn RequestBatch>;
+
+    async fn start_job(
+        &self,
+        spec: ScanJobSpec,
+        sink: Arc<dyn ExchangeSink>,
+    ) -> Result<JobHandle, EngineError>;
+
+    async fn start_program(
+        &self,
+        name: impl Into<String> + Send,
+        rate: RatePolicy,
+        safety: SafetyPolicy,
+        session_slots: Vec<SessionSlotSpec>,
+        program: Arc<dyn ScanProgram>,
+        sink: Arc<dyn ExchangeSink>,
+    ) -> Result<JobHandle, EngineError>;
 }
 
 pub struct HttpEngineBuilder {
@@ -91,6 +111,8 @@ impl HttpEngineBuilder {
             inner: Arc::new(EngineInner {
                 connector: TransportConnector::new(self.tls),
                 pool: ConnectionPool::new(self.max_idle_per_host, self.idle_ttl),
+                rate_budgets: RateBudgetManager::new(),
+                payload_store: PayloadStore::new(),
                 guardrail: self.guardrail,
                 hooks: self.hooks,
                 seq: AtomicU64::new(0),
@@ -102,6 +124,8 @@ impl HttpEngineBuilder {
 struct EngineInner {
     connector: TransportConnector,
     pool: ConnectionPool,
+    rate_budgets: RateBudgetManager,
+    payload_store: PayloadStore,
     guardrail: ScopeGuardrail,
     hooks: Vec<Arc<dyn EngineHook>>,
     seq: AtomicU64,
@@ -113,6 +137,19 @@ pub struct DefaultHttpEngine {
 }
 
 impl DefaultHttpEngine {
+    /// Configure engine-wide keyed rate budgets shared across all concurrent jobs.
+    pub async fn set_rate_budgets(&self, budgets: Vec<RateBudget>) {
+        self.inner.rate_budgets.set_budgets(budgets).await;
+    }
+
+    pub fn rate_budgets(&self) -> RateBudgetManager {
+        self.inner.rate_budgets.clone()
+    }
+
+    /// Access the content-addressed payload store for `PayloadSource::ContentAddressed`.
+    pub fn payload_store(&self) -> PayloadStore {
+        self.inner.payload_store.clone()
+    }
     async fn execute_single_hop(&self, plan: &RequestPlan) -> Result<ExchangeRecord, EngineError> {
         let effective_proto = plan.options.protocol.unwrap_or(plan.target.protocol);
         if effective_proto == ProtocolPreference::Http3Only {
@@ -497,6 +534,43 @@ impl HttpEngine for DefaultHttpEngine {
             self.inner.connector.clone(),
             self.inner.guardrail.clone(),
         ))
+    }
+
+    async fn start_job(
+        &self,
+        spec: ScanJobSpec,
+        sink: Arc<dyn ExchangeSink>,
+    ) -> Result<JobHandle, EngineError> {
+        spawn_scan_job(
+            self.clone(),
+            self.inner.rate_budgets.clone(),
+            self.inner.payload_store.clone(),
+            spec,
+            sink,
+        )
+        .await
+    }
+
+    async fn start_program(
+        &self,
+        name: impl Into<String> + Send,
+        rate: RatePolicy,
+        safety: SafetyPolicy,
+        session_slots: Vec<SessionSlotSpec>,
+        program: Arc<dyn ScanProgram>,
+        sink: Arc<dyn ExchangeSink>,
+    ) -> Result<JobHandle, EngineError> {
+        spawn_scan_program(
+            self.clone(),
+            self.inner.rate_budgets.clone(),
+            name,
+            rate,
+            safety,
+            session_slots,
+            program,
+            sink,
+        )
+        .await
     }
 }
 
