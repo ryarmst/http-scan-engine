@@ -1,0 +1,8 @@
+[package]
+name = "engine-h2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engine-core.workspace = true

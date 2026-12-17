@@ -1,0 +1,426 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use engine_core::{
+    apply_derived_fields, BatchId, BatchItemId, BatchPrepareReport, BatchResult, ConnectOptions,
+    ConnectionId, ConnectionMetadata, EngineError, ExchangeError, ExchangeId, ExchangeMetrics,
+    ExchangeRecord, MaterializeContext, Protocol, RequestPlan, ScopeGuardrail, SentRequest,
+    SyncStrategy, WireRequest,
+};
+use engine_h1::{serialize_request, split_tail, ConnTimings, H1Connection};
+use engine_transport::TransportConnector;
+use tokio::sync::{Barrier, Semaphore};
+
+use crate::engine::DefaultHttpEngine;
+use crate::HttpEngine;
+
+/// Synchronized request batch (Turbo Intruder-style Gate).
+#[async_trait]
+pub trait RequestBatch: Send {
+    fn queue(&mut self, plan: RequestPlan) -> BatchItemId;
+
+    /// Stage connections and prefix bytes/frames up to the synchronization barrier.
+    async fn prepare(&mut self) -> Result<BatchPrepareReport, EngineError>;
+
+    /// Release all staged items simultaneously and collect results + timing spread.
+    async fn release(self: Box<Self>) -> Result<BatchResult, EngineError>;
+}
+
+struct QueuedItem {
+    #[allow(dead_code)]
+    id: BatchItemId,
+    index: usize,
+    plan: RequestPlan,
+}
+
+struct StagedH1Item {
+    index: usize,
+    plan: RequestPlan,
+    materialized_req: WireRequest,
+    full_wire: Bytes,
+    tail: Bytes,
+    conn: H1Connection,
+    meta: ConnectionMetadata,
+    conn_timings: ConnTimings,
+}
+
+pub struct DefaultRequestBatch {
+    batch_id: BatchId,
+    strategy: SyncStrategy,
+    engine: DefaultHttpEngine,
+    connector: TransportConnector,
+    guardrail: ScopeGuardrail,
+    queued: Vec<QueuedItem>,
+    staged_h1: Option<Vec<StagedH1Item>>,
+}
+
+impl DefaultRequestBatch {
+    pub fn new(
+        strategy: SyncStrategy,
+        engine: DefaultHttpEngine,
+        connector: TransportConnector,
+        guardrail: ScopeGuardrail,
+    ) -> Self {
+        Self {
+            batch_id: BatchId::new(),
+            strategy,
+            engine,
+            connector,
+            guardrail,
+            queued: Vec::new(),
+            staged_h1: None,
+        }
+    }
+
+    fn compute_spreads(exchanges: &[ExchangeRecord]) -> (Duration, Option<Duration>) {
+        let mut min_send = u64::MAX;
+        let mut max_send = 0u64;
+        let mut min_fb = u64::MAX;
+        let mut max_fb = 0u64;
+        let mut send_count = 0usize;
+        let mut fb_count = 0usize;
+
+        for ex in exchanges {
+            if ex.error.is_none() {
+                let s = ex.metrics.timings.last_byte_sent_mono_ns;
+                if s > 0 {
+                    min_send = min_send.min(s);
+                    max_send = max_send.max(s);
+                    send_count += 1;
+                }
+                if let Some(fb) = ex.metrics.timings.first_byte_recv_mono_ns {
+                    min_fb = min_fb.min(fb);
+                    max_fb = max_fb.max(fb);
+                    fb_count += 1;
+                }
+            }
+        }
+
+        let send_spread = if send_count >= 2 {
+            Duration::from_nanos(max_send.saturating_sub(min_send))
+        } else {
+            Duration::ZERO
+        };
+        let ttfb_spread = if fb_count >= 2 {
+            Some(Duration::from_nanos(max_fb.saturating_sub(min_fb)))
+        } else {
+            None
+        };
+        (send_spread, ttfb_spread)
+    }
+}
+
+#[async_trait]
+impl RequestBatch for DefaultRequestBatch {
+    fn queue(&mut self, plan: RequestPlan) -> BatchItemId {
+        let id = BatchItemId::new();
+        let index = self.queued.len();
+        self.queued.push(QueuedItem { id, index, plan });
+        id
+    }
+
+    async fn prepare(&mut self) -> Result<BatchPrepareReport, EngineError> {
+        let start = Instant::now();
+        match &self.strategy {
+            SyncStrategy::Http2SinglePacket { .. } => {
+                return Err(engine_h2::not_yet_implemented());
+            }
+            SyncStrategy::Http3Burst => {
+                return Err(engine_h3::unsupported_error());
+            }
+            SyncStrategy::Concurrent { .. } | SyncStrategy::Paced { .. } => {
+                return Ok(BatchPrepareReport {
+                    batch_id: self.batch_id,
+                    staged_count: self.queued.len(),
+                    prepare_duration: start.elapsed(),
+                });
+            }
+            SyncStrategy::Http1LastByteSync {
+                tail_bytes,
+                inter_stage_delay,
+                ..
+            } => {
+                let tail_bytes = *tail_bytes;
+                let inter_stage_delay = *inter_stage_delay;
+                let mut handles = Vec::with_capacity(self.queued.len());
+
+                for item in self.queued.drain(..) {
+                    let connector = self.connector.clone();
+                    let guardrail = self.guardrail.clone();
+                    handles.push(tokio::spawn(async move {
+                        let url = item.plan.effective_url();
+                        guardrail.check_url_and_safety(&url, item.plan.options.safety_class)?;
+
+                        let materialized = if item.plan.derived_fields.is_empty() {
+                            item.plan.request.clone()
+                        } else {
+                            apply_derived_fields(
+                                item.plan.request.clone(),
+                                &item.plan.derived_fields,
+                                &MaterializeContext::default(),
+                            )?
+                        };
+
+                        let full_wire = serialize_request(&materialized, &item.plan.target)?;
+                        let (prefix, tail) = split_tail(&full_wire, tail_bytes);
+
+                        let connect_opts = ConnectOptions {
+                            timeouts: item.plan.options.timeouts.clone(),
+                            tls_profile: item.plan.options.tls_profile.clone(),
+                            proxy: item.plan.options.proxy.clone(),
+                            socket_opts: item.plan.options.socket_opts.clone(),
+                        };
+
+                        let connected = connector
+                            .connect(&item.plan.target, &connect_opts, None)
+                            .await?;
+
+                        let meta = ConnectionMetadata {
+                            connection_id: ConnectionId::new(),
+                            reused: false,
+                            protocol: connected.protocol,
+                            local_addr: connected.local_addr,
+                            remote_addr: connected.remote_addr,
+                            tls: connected.tls,
+                            stream_id: None,
+                        };
+                        let conn_timings = ConnTimings {
+                            queue_wait: Duration::ZERO,
+                            dns: connected.dns_duration,
+                            tcp_connect: Some(connected.tcp_connect_duration),
+                            tls_handshake: connected.tls_handshake_duration,
+                        };
+
+                        let mut h1 = H1Connection::new(connected.stream);
+                        // Ensure prefix flushes promptly to the remote server's read buffer.
+                        let _ = h1.set_nodelay(true);
+                        h1.stage_prefix(&prefix).await?;
+
+                        Ok::<StagedH1Item, EngineError>(StagedH1Item {
+                            index: item.index,
+                            plan: item.plan,
+                            materialized_req: materialized,
+                            full_wire,
+                            tail,
+                            conn: h1,
+                            meta,
+                            conn_timings,
+                        })
+                    }));
+                }
+
+                let mut staged = Vec::with_capacity(handles.len());
+                for h in handles {
+                    let item = h
+                        .await
+                        .map_err(|e| EngineError::Batch(format!("prepare task panicked: {e}")))??;
+                    staged.push(item);
+                }
+                staged.sort_by_key(|s| s.index);
+
+                if !inter_stage_delay.is_zero() {
+                    tokio::time::sleep(inter_stage_delay).await;
+                }
+
+                let staged_count = staged.len();
+                self.staged_h1 = Some(staged);
+                Ok(BatchPrepareReport {
+                    batch_id: self.batch_id,
+                    staged_count,
+                    prepare_duration: start.elapsed(),
+                })
+            }
+        }
+    }
+
+    async fn release(mut self: Box<Self>) -> Result<BatchResult, EngineError> {
+        match self.strategy.clone() {
+            SyncStrategy::Http2SinglePacket { .. } => Err(engine_h2::not_yet_implemented()),
+            SyncStrategy::Http3Burst => Err(engine_h3::unsupported_error()),
+            SyncStrategy::Concurrent { max_in_flight } => {
+                let sem = Arc::new(Semaphore::new(max_in_flight.max(1)));
+                let batch_id = self.batch_id;
+                let mut handles = Vec::with_capacity(self.queued.len());
+
+                for item in self.queued.drain(..) {
+                    let engine = self.engine.clone();
+                    let sem = sem.clone();
+                    handles.push(tokio::spawn(async move {
+                        let _permit = sem.acquire_owned().await.unwrap();
+                        let idx = item.index;
+                        let mut rec = match engine.send(item.plan.clone()).await {
+                            Ok(r) => r,
+                            Err(err) => failed_exchange(batch_id, idx as u64, &item.plan, err),
+                        };
+                        rec.batch_id = Some(batch_id);
+                        rec.sequence = idx as u64;
+                        (idx, rec)
+                    }));
+                }
+
+                let mut pairs = Vec::with_capacity(handles.len());
+                for h in handles {
+                    pairs.push(
+                        h.await
+                            .map_err(|e| EngineError::Batch(format!("batch task panicked: {e}")))?,
+                    );
+                }
+                pairs.sort_by_key(|(idx, _)| *idx);
+                let exchanges: Vec<ExchangeRecord> = pairs.into_iter().map(|(_, r)| r).collect();
+                let (send_spread, ttfb_spread) = Self::compute_spreads(&exchanges);
+                Ok(BatchResult {
+                    batch_id,
+                    strategy: self.strategy,
+                    exchanges,
+                    send_spread,
+                    ttfb_spread,
+                })
+            }
+            SyncStrategy::Paced { interval, .. } => {
+                let batch_id = self.batch_id;
+                let mut exchanges = Vec::with_capacity(self.queued.len());
+                for (i, item) in self.queued.drain(..).enumerate() {
+                    if i > 0 && !interval.is_zero() {
+                        tokio::time::sleep(interval).await;
+                    }
+                    let mut rec = match self.engine.send(item.plan.clone()).await {
+                        Ok(r) => r,
+                        Err(err) => failed_exchange(batch_id, item.index as u64, &item.plan, err),
+                    };
+                    rec.batch_id = Some(batch_id);
+                    rec.sequence = item.index as u64;
+                    exchanges.push(rec);
+                }
+                let (send_spread, ttfb_spread) = Self::compute_spreads(&exchanges);
+                Ok(BatchResult {
+                    batch_id,
+                    strategy: self.strategy,
+                    exchanges,
+                    send_spread,
+                    ttfb_spread,
+                })
+            }
+            SyncStrategy::Http1LastByteSync {
+                disable_nagle_on_flush,
+                ..
+            } => {
+                if self.staged_h1.is_none() {
+                    self.prepare().await?;
+                }
+                let staged = self.staged_h1.take().unwrap_or_default();
+                let batch_id = self.batch_id;
+                let count = staged.len();
+                if count == 0 {
+                    return Ok(BatchResult {
+                        batch_id,
+                        strategy: self.strategy,
+                        exchanges: Vec::new(),
+                        send_spread: Duration::ZERO,
+                        ttfb_spread: None,
+                    });
+                }
+
+                let barrier = Arc::new(Barrier::new(count));
+                let mut handles = Vec::with_capacity(count);
+
+                for mut item in staged {
+                    let barrier = barrier.clone();
+                    handles.push(tokio::spawn(async move {
+                        let _ = item.conn.set_nodelay(disable_nagle_on_flush);
+                        // Synchronize all N tasks right before flushing the final byte(s).
+                        barrier.wait().await;
+
+                        let idx = item.index;
+                        let rec = match item
+                            .conn
+                            .release_tail_and_read(
+                                &item.tail,
+                                &item.full_wire,
+                                &item.materialized_req,
+                                &item.plan.options,
+                                false,
+                                item.conn_timings,
+                            )
+                            .await
+                        {
+                            Ok(out) => ExchangeRecord {
+                                exchange_id: ExchangeId::new(),
+                                job_id: None,
+                                batch_id: Some(batch_id),
+                                session_slot: item.plan.options.session_slot.clone(),
+                                sequence: idx as u64,
+                                attribution: item.plan.attribution.clone(),
+                                applied_payloads: Vec::new(),
+                                target: item.plan.target.clone(),
+                                request: out.sent_request,
+                                response: Some(out.response),
+                                error: None,
+                                connection: item.meta,
+                                metrics: out.metrics,
+                                trigger_hits: Vec::new(),
+                            },
+                            Err(err) => failed_exchange(batch_id, idx as u64, &item.plan, err),
+                        };
+                        (idx, rec)
+                    }));
+                }
+
+                let mut pairs = Vec::with_capacity(count);
+                for h in handles {
+                    pairs.push(
+                        h.await
+                            .map_err(|e| EngineError::Batch(format!("release task panicked: {e}")))?,
+                    );
+                }
+                pairs.sort_by_key(|(idx, _)| *idx);
+                let exchanges: Vec<ExchangeRecord> = pairs.into_iter().map(|(_, r)| r).collect();
+                let (send_spread, ttfb_spread) = Self::compute_spreads(&exchanges);
+                Ok(BatchResult {
+                    batch_id,
+                    strategy: self.strategy,
+                    exchanges,
+                    send_spread,
+                    ttfb_spread,
+                })
+            }
+        }
+    }
+}
+
+fn failed_exchange(
+    batch_id: BatchId,
+    sequence: u64,
+    plan: &RequestPlan,
+    err: EngineError,
+) -> ExchangeRecord {
+    let raw = plan
+        .request
+        .to_h1_bytes(&plan.target)
+        .unwrap_or_default();
+    ExchangeRecord {
+        exchange_id: ExchangeId::new(),
+        job_id: None,
+        batch_id: Some(batch_id),
+        session_slot: plan.options.session_slot.clone(),
+        sequence,
+        attribution: plan.attribution.clone(),
+        applied_payloads: Vec::new(),
+        target: plan.target.clone(),
+        request: SentRequest::from_wire(plan.request.clone(), &raw, plan.options.capture_raw_wire),
+        response: None,
+        error: Some(ExchangeError::from(&err)),
+        connection: ConnectionMetadata {
+            connection_id: ConnectionId::new(),
+            reused: false,
+            protocol: Protocol::Http1_1,
+            local_addr: None,
+            remote_addr: None,
+            tls: None,
+            stream_id: None,
+        },
+        metrics: ExchangeMetrics::default(),
+        trigger_hits: Vec::new(),
+    }
+}

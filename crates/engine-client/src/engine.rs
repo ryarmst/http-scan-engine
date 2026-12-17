@@ -1,0 +1,400 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use engine_core::{
+    apply_derived_fields, ConnectOptions, ConnectionId, ConnectionMetadata, EngineError,
+    ExchangeId, ExchangeRecord, MaterializeContext, ProtocolPreference, RedirectPolicy,
+    RequestPlan, ScopeGuardrail, SyncStrategy, Target, WireRequest,
+};
+use engine_h1::{ConnTimings, H1Connection};
+use engine_transport::{RustlsConnector, TlsConnector, TransportConnector};
+
+use crate::batch::{DefaultRequestBatch, RequestBatch};
+use crate::hooks::{EngineHook, RequestContext, WireDirection};
+use crate::pinned::{H1PinnedConnection, PinnedConnection};
+use crate::pool::{ConnectionPool, PoolKey};
+
+/// Primary execution interface for the HTTP engine.
+#[async_trait]
+pub trait HttpEngine: Send + Sync {
+    async fn send(&self, plan: RequestPlan) -> Result<ExchangeRecord, EngineError>;
+
+    async fn get(&self, url: &str) -> Result<ExchangeRecord, EngineError> {
+        let plan = RequestPlan::from_url(url)?;
+        self.send(plan).await
+    }
+
+    async fn connect(
+        &self,
+        target: &Target,
+        opts: ConnectOptions,
+    ) -> Result<Box<dyn PinnedConnection>, EngineError>;
+
+    fn batch(&self, strategy: SyncStrategy) -> Box<dyn RequestBatch>;
+}
+
+pub struct HttpEngineBuilder {
+    tls: Arc<dyn TlsConnector>,
+    guardrail: ScopeGuardrail,
+    max_idle_per_host: usize,
+    idle_ttl: Duration,
+    hooks: Vec<Arc<dyn EngineHook>>,
+}
+
+impl Default for HttpEngineBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpEngineBuilder {
+    pub fn new() -> Self {
+        Self {
+            tls: Arc::new(RustlsConnector::new()),
+            guardrail: ScopeGuardrail::default(),
+            max_idle_per_host: 16,
+            idle_ttl: Duration::from_secs(60),
+            hooks: Vec::new(),
+        }
+    }
+
+    pub fn with_tls_connector(mut self, tls: Arc<dyn TlsConnector>) -> Self {
+        self.tls = tls;
+        self
+    }
+
+    pub fn with_scope_guardrail(mut self, guardrail: ScopeGuardrail) -> Self {
+        self.guardrail = guardrail;
+        self
+    }
+
+    pub fn with_max_idle_per_host(mut self, max: usize) -> Self {
+        self.max_idle_per_host = max;
+        self
+    }
+
+    pub fn with_idle_ttl(mut self, ttl: Duration) -> Self {
+        self.idle_ttl = ttl;
+        self
+    }
+
+    pub fn with_hook(mut self, hook: Arc<dyn EngineHook>) -> Self {
+        self.hooks.push(hook);
+        self
+    }
+
+    pub fn build(self) -> Result<DefaultHttpEngine, EngineError> {
+        Ok(DefaultHttpEngine {
+            inner: Arc::new(EngineInner {
+                connector: TransportConnector::new(self.tls),
+                pool: ConnectionPool::new(self.max_idle_per_host, self.idle_ttl),
+                guardrail: self.guardrail,
+                hooks: self.hooks,
+                seq: AtomicU64::new(0),
+            }),
+        })
+    }
+}
+
+struct EngineInner {
+    connector: TransportConnector,
+    pool: ConnectionPool,
+    guardrail: ScopeGuardrail,
+    hooks: Vec<Arc<dyn EngineHook>>,
+    seq: AtomicU64,
+}
+
+#[derive(Clone)]
+pub struct DefaultHttpEngine {
+    inner: Arc<EngineInner>,
+}
+
+impl DefaultHttpEngine {
+    async fn execute_single_hop(&self, plan: &RequestPlan) -> Result<ExchangeRecord, EngineError> {
+        let effective_proto = plan.options.protocol.unwrap_or(plan.target.protocol);
+        match effective_proto {
+            ProtocolPreference::Http2Only | ProtocolPreference::Http2PriorKnowledge => {
+                return Err(engine_h2::not_yet_implemented());
+            }
+            ProtocolPreference::Http3Only => {
+                return Err(engine_h3::unsupported_error());
+            }
+            ProtocolPreference::Auto | ProtocolPreference::Http1Only => {}
+        }
+
+        // Enforce scope allowlist/excludes + SafetyClass ceiling pre-send.
+        let url = plan.effective_url();
+        self.inner
+            .guardrail
+            .check_url_and_safety(&url, plan.options.safety_class)?;
+
+        // Materialize post-insertion derived fields if present.
+        let materialized_req = if plan.derived_fields.is_empty() {
+            plan.request.clone()
+        } else {
+            apply_derived_fields(
+                plan.request.clone(),
+                &plan.derived_fields,
+                &MaterializeContext::default(),
+            )?
+        };
+
+        let pool_key = PoolKey::from_target(
+            &plan.target,
+            plan.options.proxy.as_ref(),
+            plan.options.tls_profile.as_ref(),
+        );
+
+        // Try reusing a pooled idle keep-alive connection first (retry once on stale EOF).
+        if let Some(mut pooled) = self.inner.pool.checkout(&pool_key).await {
+            match pooled
+                .conn
+                .send_request(
+                    &materialized_req,
+                    &plan.target,
+                    &plan.options,
+                    true,
+                    ConnTimings::default(),
+                )
+                .await
+            {
+                Ok(out) => {
+                    let meta = pooled.meta.clone();
+                    if out.keep_alive {
+                        self.inner
+                            .pool
+                            .checkin(pool_key, pooled.conn, pooled.meta)
+                            .await;
+                    }
+                    return Ok(self.build_record(plan, out, meta).await);
+                }
+                Err(EngineError::ConnectionClosed(_)) => {
+                    // Pooled socket was closed by server while idle; fall through to fresh dial.
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // Dial fresh connection.
+        let connect_opts = ConnectOptions {
+            timeouts: plan.options.timeouts.clone(),
+            tls_profile: plan.options.tls_profile.clone(),
+            proxy: plan.options.proxy.clone(),
+            socket_opts: plan.options.socket_opts.clone(),
+        };
+        let connected = self
+            .inner
+            .connector
+            .connect(&plan.target, &connect_opts, None)
+            .await?;
+
+        let meta = ConnectionMetadata {
+            connection_id: ConnectionPool::new_connection_id(),
+            reused: false,
+            protocol: connected.protocol,
+            local_addr: connected.local_addr,
+            remote_addr: connected.remote_addr,
+            tls: connected.tls,
+            stream_id: None,
+        };
+        let conn_timings = ConnTimings {
+            queue_wait: Duration::ZERO,
+            dns: connected.dns_duration,
+            tcp_connect: Some(connected.tcp_connect_duration),
+            tls_handshake: connected.tls_handshake_duration,
+        };
+
+        let mut h1 = H1Connection::new(connected.stream);
+        let out = h1
+            .send_request(
+                &materialized_req,
+                &plan.target,
+                &plan.options,
+                false,
+                conn_timings,
+            )
+            .await?;
+
+        if out.keep_alive {
+            self.inner
+                .pool
+                .checkin(pool_key, h1, meta.clone())
+                .await;
+        }
+
+        Ok(self.build_record(plan, out, meta).await)
+    }
+
+    async fn build_record(
+        &self,
+        plan: &RequestPlan,
+        out: engine_h1::H1ExchangeOutput,
+        meta: ConnectionMetadata,
+    ) -> ExchangeRecord {
+        if let Some(raw) = &out.sent_request.raw_wire {
+            for hook in &self.inner.hooks {
+                hook.on_wire_bytes(meta.connection_id, WireDirection::Send, raw)
+                    .await;
+            }
+        }
+        if let Some(raw) = &out.response.raw_wire {
+            for hook in &self.inner.hooks {
+                hook.on_wire_bytes(meta.connection_id, WireDirection::Recv, raw)
+                    .await;
+            }
+        }
+
+        let seq = self.inner.seq.fetch_add(1, Ordering::Relaxed);
+        ExchangeRecord {
+            exchange_id: ExchangeId::new(),
+            job_id: None,
+            batch_id: None,
+            session_slot: plan.options.session_slot.clone(),
+            sequence: seq,
+            attribution: plan.attribution.clone(),
+            applied_payloads: Vec::new(),
+            target: plan.target.clone(),
+            request: out.sent_request,
+            response: Some(out.response),
+            error: None,
+            connection: meta,
+            metrics: out.metrics,
+            trigger_hits: Vec::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl HttpEngine for DefaultHttpEngine {
+    async fn send(&self, plan: RequestPlan) -> Result<ExchangeRecord, EngineError> {
+        let mut ctx = RequestContext { plan };
+        for hook in &self.inner.hooks {
+            hook.before_request(&mut ctx).await?;
+        }
+
+        let mut current_plan = ctx.plan;
+        let max_hops = match current_plan.options.redirects {
+            RedirectPolicy::FollowNone => 0,
+            RedirectPolicy::Follow { max_hops, .. } => max_hops,
+        };
+
+        let mut hops = 0usize;
+        loop {
+            let record = self.execute_single_hop(&current_plan).await?;
+            for hook in &self.inner.hooks {
+                hook.after_exchange(&record).await;
+            }
+
+            let status = record.metrics.status_code.unwrap_or(0);
+            let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
+            if !is_redirect || hops >= max_hops {
+                return Ok(record);
+            }
+
+            let Some(location) = &record.metrics.redirect_location else {
+                return Ok(record);
+            };
+
+            let next_url = resolve_redirect_url(&current_plan.effective_url(), location)?;
+            let (next_target, next_req_target) = Target::from_url(&next_url)?;
+
+            let same_origin = next_target.scheme == current_plan.target.scheme
+                && next_target.host.eq_ignore_ascii_case(&current_plan.target.host)
+                && next_target.port == current_plan.target.port;
+            let preserve_auth = match current_plan.options.redirects {
+                RedirectPolicy::Follow {
+                    preserve_auth_cross_origin,
+                    ..
+                } => preserve_auth_cross_origin,
+                RedirectPolicy::FollowNone => false,
+            };
+
+            let mut next_req = WireRequest::get(next_req_target);
+            if let WireRequest::Structured { headers, .. } = &current_plan.request {
+                for h in headers {
+                    if h.name_eq_ignore_ascii_case(b"host")
+                        || h.name_eq_ignore_ascii_case(b"content-length")
+                    {
+                        continue;
+                    }
+                    if !same_origin
+                        && !preserve_auth
+                        && (h.name_eq_ignore_ascii_case(b"authorization")
+                            || h.name_eq_ignore_ascii_case(b"cookie"))
+                    {
+                        continue;
+                    }
+                    next_req = next_req.with_header(h.name.clone(), h.value.clone());
+                }
+            }
+
+            current_plan.target = next_target;
+            current_plan.request = next_req;
+            hops += 1;
+        }
+    }
+
+    async fn connect(
+        &self,
+        target: &Target,
+        opts: ConnectOptions,
+    ) -> Result<Box<dyn PinnedConnection>, EngineError> {
+        match target.protocol {
+            ProtocolPreference::Http2Only | ProtocolPreference::Http2PriorKnowledge => {
+                return Err(engine_h2::not_yet_implemented());
+            }
+            ProtocolPreference::Http3Only => {
+                return Err(engine_h3::unsupported_error());
+            }
+            ProtocolPreference::Auto | ProtocolPreference::Http1Only => {}
+        }
+
+        let connected = self.inner.connector.connect(target, &opts, None).await?;
+        let meta = ConnectionMetadata {
+            connection_id: ConnectionId::new(),
+            reused: false,
+            protocol: connected.protocol,
+            local_addr: connected.local_addr,
+            remote_addr: connected.remote_addr,
+            tls: connected.tls,
+            stream_id: None,
+        };
+        let conn_timings = ConnTimings {
+            queue_wait: Duration::ZERO,
+            dns: connected.dns_duration,
+            tcp_connect: Some(connected.tcp_connect_duration),
+            tls_handshake: connected.tls_handshake_duration,
+        };
+        let h1 = H1Connection::new(connected.stream);
+        Ok(Box::new(H1PinnedConnection::new(
+            target.clone(),
+            h1,
+            meta,
+            conn_timings,
+            self.inner.guardrail.clone(),
+        )))
+    }
+
+    fn batch(&self, strategy: SyncStrategy) -> Box<dyn RequestBatch> {
+        Box::new(DefaultRequestBatch::new(
+            strategy,
+            self.clone(),
+            self.inner.connector.clone(),
+            self.inner.guardrail.clone(),
+        ))
+    }
+}
+
+fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String, EngineError> {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return Ok(location.to_string());
+    }
+    let (base_target, _) = Target::from_url(base_url)?;
+    if location.starts_with('/') {
+        Ok(format!("{}{}", base_target.origin_url(), location))
+    } else {
+        Ok(format!("{}/{}", base_target.origin_url(), location))
+    }
+}

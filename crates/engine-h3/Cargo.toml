@@ -1,0 +1,11 @@
+[package]
+name = "engine-h3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+thiserror.workspace = true

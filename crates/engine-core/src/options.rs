@@ -1,0 +1,382 @@
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Attribution, BatchId, DerivedField, EngineError, ExchangeRecord, ProtocolPreference,
+    SafetyClass, Target, WireRequest,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeoutConfig {
+    pub connect: Duration,
+    pub tls_handshake: Duration,
+    pub read: Duration,
+    pub total: Duration,
+}
+
+impl Default for TimeoutConfig {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(10),
+            tls_handshake: Duration::from_secs(10),
+            read: Duration::from_secs(30),
+            total: Duration::from_secs(60),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum RedirectPolicy {
+    /// Default for security scanners: inspect 3xx responses explicitly.
+    #[default]
+    FollowNone,
+    Follow {
+        max_hops: usize,
+        preserve_auth_cross_origin: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientCertConfig {
+    pub cert_chain_pem: Vec<u8>,
+    pub private_key_pem: Vec<u8>,
+}
+
+/// Pluggable TLS configuration designed for both `rustls` and future BoringSSL impersonation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsProfile {
+    /// Skip certificate chain verification (useful for local/staging self-signed targets).
+    #[serde(default)]
+    pub danger_accept_invalid_certs: bool,
+    /// Additional trusted PEM root certificates (useful for local CAs / integration tests).
+    #[serde(default)]
+    pub extra_root_certs_pem: Vec<Vec<u8>>,
+    /// Explicit ALPN protocol list override (e.g. `[b"http/1.1"]` or `[b"h2", b"http/1.1"]`).
+    #[serde(default)]
+    pub alpn_protocols: Option<Vec<Vec<u8>>>,
+    /// Optional client certificate for mTLS.
+    #[serde(default)]
+    pub client_cert: Option<ClientCertConfig>,
+    /// Named browser TLS impersonation preset (honored once `tls-boring` is enabled in M5).
+    #[serde(default)]
+    pub impersonate_preset: Option<String>,
+}
+
+/// Composite browser fingerprint profile (TLS + HTTP/2 SETTINGS + default header ordering).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientFingerprintProfile {
+    pub name: String,
+    pub tls: TlsProfile,
+    pub default_header_order: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProxyConfig {
+    HttpConnect {
+        host: String,
+        port: u16,
+        username: Option<String>,
+        password: Option<String>,
+    },
+    Socks5 {
+        host: String,
+        port: u16,
+        username: Option<String>,
+        password: Option<String>,
+    },
+}
+
+/// Low-level TCP/UDP socket tuning applied via `socket2`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketOptions {
+    pub tcp_nodelay: bool,
+    /// Linux `TCP_CORK` hint during staged writes (ignored on non-Linux).
+    pub tcp_cork_on_stage: bool,
+    pub local_bind_addr: Option<SocketAddr>,
+    pub send_buffer_size: Option<usize>,
+    pub recv_buffer_size: Option<usize>,
+    pub keepalive: Option<Duration>,
+}
+
+impl Default for SocketOptions {
+    fn default() -> Self {
+        Self {
+            tcp_nodelay: true,
+            tcp_cork_on_stage: false,
+            local_bind_addr: None,
+            send_buffer_size: None,
+            recv_buffer_size: None,
+            keepalive: Some(Duration::from_secs(30)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RequestOptions {
+    #[serde(default)]
+    pub protocol: Option<ProtocolPreference>,
+    #[serde(default)]
+    pub timeouts: TimeoutConfig,
+    #[serde(default)]
+    pub redirects: RedirectPolicy,
+    #[serde(default)]
+    pub tls_profile: Option<TlsProfile>,
+    #[serde(default)]
+    pub client_fingerprint: Option<ClientFingerprintProfile>,
+    #[serde(default)]
+    pub proxy: Option<ProxyConfig>,
+    #[serde(default)]
+    pub socket_opts: SocketOptions,
+    #[serde(default)]
+    pub capture_raw_wire: bool,
+    #[serde(default)]
+    pub max_response_body_bytes: Option<usize>,
+    /// Hard streaming decompression limit (default 16 MiB).
+    #[serde(default)]
+    pub max_decoded_body_bytes: Option<usize>,
+    #[serde(default)]
+    pub session_slot: Option<String>,
+    #[serde(default)]
+    pub safety_class: SafetyClass,
+    #[serde(default)]
+    pub baseline_key: Option<String>,
+    #[serde(default)]
+    pub expected_delay: Option<Duration>,
+    #[serde(default)]
+    pub exclude_from_drift: bool,
+}
+
+impl Default for RequestOptions {
+    fn default() -> Self {
+        Self {
+            protocol: None,
+            timeouts: TimeoutConfig::default(),
+            redirects: RedirectPolicy::FollowNone,
+            tls_profile: None,
+            client_fingerprint: None,
+            proxy: None,
+            socket_opts: SocketOptions::default(),
+            capture_raw_wire: false,
+            max_response_body_bytes: Some(256 * 1024),
+            max_decoded_body_bytes: Some(16 * 1024 * 1024),
+            session_slot: None,
+            safety_class: SafetyClass::Safe,
+            baseline_key: None,
+            expected_delay: None,
+            exclude_from_drift: false,
+        }
+    }
+}
+
+impl RequestOptions {
+    pub fn raw_capture() -> Self {
+        Self {
+            capture_raw_wire: true,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RequestPlan {
+    pub target: Target,
+    pub request: WireRequest,
+    #[serde(default)]
+    pub derived_fields: Vec<DerivedField>,
+    #[serde(default)]
+    pub options: RequestOptions,
+    #[serde(default)]
+    pub attribution: Attribution,
+}
+
+impl RequestPlan {
+    pub fn new(target: Target, request: WireRequest) -> Self {
+        Self {
+            target,
+            request,
+            derived_fields: Vec::new(),
+            options: RequestOptions::default(),
+            attribution: Attribution::default(),
+        }
+    }
+
+    pub fn from_url(url: &str) -> Result<Self, EngineError> {
+        let (target, req_target) = Target::from_url(url)?;
+        Ok(Self::new(target, WireRequest::get(req_target)))
+    }
+
+    pub fn with_options(mut self, options: RequestOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    pub fn with_attribution(mut self, attribution: Attribution) -> Self {
+        self.attribution = attribution;
+        self
+    }
+
+    pub fn with_derived_fields(mut self, derived_fields: Vec<DerivedField>) -> Self {
+        self.derived_fields = derived_fields;
+        self
+    }
+
+    pub fn with_tag(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.attribution.extra.insert(key.into(), value.into());
+        self
+    }
+
+    /// Reconstruct the effective full URL for scope allowlist/exclude checks.
+    pub fn effective_url(&self) -> String {
+        let path = self
+            .request
+            .target_bytes()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_else(|| "/".to_string());
+        if path.starts_with("http://") || path.starts_with("https://") {
+            path
+        } else if path.starts_with('/') {
+            format!("{}{}", self.target.origin_url(), path)
+        } else {
+            format!("{}/{}", self.target.origin_url(), path)
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ConnectOptions {
+    pub timeouts: TimeoutConfig,
+    pub tls_profile: Option<TlsProfile>,
+    pub proxy: Option<ProxyConfig>,
+    pub socket_opts: SocketOptions,
+}
+
+/// Strategy controlling how a `RequestBatch` gate dispatches queued requests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "strategy", rename_all = "snake_case")]
+pub enum SyncStrategy {
+    Concurrent {
+        max_in_flight: usize,
+    },
+    /// HTTP/1.1 Last-Byte Sync: pre-send all bytes except `tail_bytes` across N sockets,
+    /// wait at barrier, then flush tails simultaneously.
+    Http1LastByteSync {
+        tail_bytes: usize,
+        warmup_connections: bool,
+        disable_nagle_on_flush: bool,
+        inter_stage_delay: Duration,
+    },
+    /// HTTP/2 Single-Packet Release (implemented in Milestone 2).
+    Http2SinglePacket {
+        warm_ping: bool,
+        use_tcp_cork: bool,
+        final_frame_split_bytes: usize,
+    },
+    /// Placeholder for HTTP/3 QUIC coalesced burst release (Milestone 5).
+    Http3Burst,
+    /// Deterministic timing/pacing schedule.
+    Paced {
+        interval: Duration,
+        jitter: Duration,
+        interleave: bool,
+    },
+}
+
+impl SyncStrategy {
+    pub fn h1_last_byte_sync() -> Self {
+        Self::Http1LastByteSync {
+            tail_bytes: 1,
+            warmup_connections: true,
+            disable_nagle_on_flush: true,
+            inter_stage_delay: Duration::from_millis(5),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchPrepareReport {
+    pub batch_id: BatchId,
+    pub staged_count: usize,
+    pub prepare_duration: Duration,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchResult {
+    pub batch_id: BatchId,
+    pub strategy: SyncStrategy,
+    pub exchanges: Vec<ExchangeRecord>,
+    /// Spread between earliest and latest `last_byte_sent_mono_ns` across items.
+    pub send_spread: Duration,
+    /// Spread between earliest and latest `first_byte_recv_mono_ns` across items.
+    pub ttfb_spread: Option<Duration>,
+}
+
+/// Pre-send scope allowlist, excludes, and `SafetyClass` guardrail.
+#[derive(Clone, Debug)]
+pub struct ScopeGuardrail {
+    allowlist: Vec<Regex>,
+    excludes: Vec<Regex>,
+    max_safety_class: SafetyClass,
+}
+
+impl Default for ScopeGuardrail {
+    fn default() -> Self {
+        Self {
+            allowlist: Vec::new(),
+            excludes: Vec::new(),
+            max_safety_class: SafetyClass::ExternalSideEffect,
+        }
+    }
+}
+
+impl ScopeGuardrail {
+    pub fn new(
+        allowlist_patterns: &[String],
+        exclude_patterns: &[String],
+        max_safety_class: SafetyClass,
+    ) -> Result<Self, EngineError> {
+        let allowlist = allowlist_patterns
+            .iter()
+            .map(|p| Regex::new(p).map_err(|e| EngineError::InvalidTarget(format!("bad allowlist regex '{p}': {e}"))))
+            .collect::<Result<Vec<_>, _>>()?;
+        let excludes = exclude_patterns
+            .iter()
+            .map(|p| Regex::new(p).map_err(|e| EngineError::InvalidTarget(format!("bad exclude regex '{p}': {e}"))))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            allowlist,
+            excludes,
+            max_safety_class,
+        })
+    }
+
+    pub fn check_url_and_safety(
+        &self,
+        url: &str,
+        safety_class: SafetyClass,
+    ) -> Result<(), EngineError> {
+        if safety_class > self.max_safety_class {
+            return Err(EngineError::SafetyClassExceeded {
+                actual: safety_class,
+                max_allowed: self.max_safety_class,
+            });
+        }
+        if !self.allowlist.is_empty() && !self.allowlist.iter().any(|re| re.is_match(url)) {
+            return Err(EngineError::ScopeBlocked {
+                target: url.to_string(),
+                reason: "URL did not match scope_allowlist".into(),
+            });
+        }
+        if let Some(re) = self.excludes.iter().find(|re| re.is_match(url)) {
+            return Err(EngineError::ScopeBlocked {
+                target: url.to_string(),
+                reason: format!("URL matched scope_excludes pattern '{}'", re.as_str()),
+            });
+        }
+        Ok(())
+    }
+}
