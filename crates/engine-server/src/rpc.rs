@@ -9,9 +9,10 @@ use axum::response::IntoResponse;
 use axum::Json;
 use engine_client::{exchange_to_wasms_har, ExchangeQueryFilter, HttpEngine, WasmsRedactionRules};
 use engine_core::{
-    RateBudget, RatePolicy, RequestPlan, SafetyPolicy, ScanJobSpec, SessionSlotUpdate,
-    SyncStrategy, SCAN_IR_VERSION,
+    ConnectOptions, RateBudget, RatePolicy, RequestPlan, SafetyPolicy, ScanJobSpec,
+    SessionSlotUpdate, SyncStrategy, Target, SCAN_IR_VERSION,
 };
+use engine_ws::{WsConnectOptions, WsFrame};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -83,8 +84,8 @@ pub async fn health_handler() -> impl IntoResponse {
         "protocols": {
             "http1": true,
             "http2": true,
-            "http3": false,
-            "websocket": false
+            "http3": true,
+            "websocket": true
         },
         "tlsBackend": "rustls",
         "scriptLanguages": ["luau"]
@@ -127,9 +128,10 @@ async fn dispatch_rpc(
         "engine.capabilities" => Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "scanIrVersion": SCAN_IR_VERSION,
-            "protocols": ["http/1.0", "http/1.1", "http/2"],
+            "protocols": ["http/1.0", "http/1.1", "http/2", "http/3", "websocket"],
             "tlsBackends": ["rustls"],
             "http2Profiles": ["default", "chrome", "firefox", "safari"],
+            "http3Profiles": ["default", "chrome", "firefox", "safari"],
             "scriptLanguages": ["luau"],
             "criteriaSupport": ["simple", "regex", "jsonpath", "xpath"]
         })),
@@ -431,8 +433,122 @@ async fn dispatch_rpc(
             Ok(json!({ "entries": entries, "hashes": hashes }))
         }
 
+        "ws.connect" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                target: Target,
+                path: String,
+                #[serde(default)]
+                ws_options: WsConnectOptions,
+                #[serde(default)]
+                connect_options: ConnectOptions,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let (ws_id, handshake) = state
+                .open_ws(&p.target, &p.path, p.ws_options, p.connect_options)
+                .await
+                .map_err(engine_err)?;
+            Ok(json!({
+                "wsId": ws_id,
+                "handshake": handshake,
+            }))
+        }
+
+        "ws.send" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                ws_id: String,
+                frame: WsFrame,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let ws = state
+                .get_ws(&p.ws_id)
+                .await
+                .ok_or_else(|| (-32004, format!("WebSocket session '{}' not found", p.ws_id)))?;
+            let rec = ws
+                .lock()
+                .await
+                .send_frame(p.frame)
+                .await
+                .map_err(engine_err)?;
+            serde_json::to_value(rec).map_err(ser_err)
+        }
+
+        "ws.sendBurst" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                ws_id: String,
+                frames: Vec<WsFrame>,
+                #[serde(default)]
+                use_tcp_cork: bool,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let ws = state
+                .get_ws(&p.ws_id)
+                .await
+                .ok_or_else(|| (-32004, format!("WebSocket session '{}' not found", p.ws_id)))?;
+            let recs = ws
+                .lock()
+                .await
+                .send_burst(&p.frames, p.use_tcp_cork)
+                .await
+                .map_err(engine_err)?;
+            serde_json::to_value(recs).map_err(ser_err)
+        }
+
+        "ws.recv" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                ws_id: String,
+                #[serde(default = "default_ws_timeout_ms")]
+                timeout_ms: u64,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let ws = state
+                .get_ws(&p.ws_id)
+                .await
+                .ok_or_else(|| (-32004, format!("WebSocket session '{}' not found", p.ws_id)))?;
+            let rec = ws
+                .lock()
+                .await
+                .recv_frame(std::time::Duration::from_millis(p.timeout_ms))
+                .await
+                .map_err(engine_err)?;
+            serde_json::to_value(rec).map_err(ser_err)
+        }
+
+        "ws.close" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                ws_id: String,
+                #[serde(default = "default_ws_close_code")]
+                code: u16,
+                #[serde(default)]
+                reason: String,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let closed = state
+                .close_ws(&p.ws_id, p.code, &p.reason)
+                .await
+                .map_err(engine_err)?;
+            Ok(json!({ "closed": closed }))
+        }
+
         other => Err((-32601, format!("method not found: {other}"))),
     }
+}
+
+fn default_ws_timeout_ms() -> u64 {
+    5_000
+}
+
+fn default_ws_close_code() -> u16 {
+    1000
 }
 
 fn default_true() -> bool {

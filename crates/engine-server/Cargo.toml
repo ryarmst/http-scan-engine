@@ -8,6 +8,7 @@ license.workspace = true
 engine-core.workspace = true
 engine-client.workspace = true
 engine-script.workspace = true
+engine-ws.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true

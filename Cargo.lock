@@ -411,6 +411,7 @@ dependencies = [
  "engine-h2",
  "engine-h3",
  "engine-transport",
+ "engine-ws",
  "flate2",
  "hex",
  "hmac",
@@ -524,6 +525,7 @@ dependencies = [
  "engine-client",
  "engine-core",
  "engine-script",
+ "engine-ws",
  "futures-util",
  "serde",
  "serde_json",
@@ -561,10 +563,15 @@ name = "engine-ws"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
  "bytes",
+ "chrono",
  "engine-core",
  "engine-transport",
+ "rand 0.8.8",
+ "serde",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

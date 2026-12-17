@@ -490,3 +490,138 @@ end
     assert!(saw_pause_ack && saw_resume_ack && saw_completed);
     assert!(seen_exchanges >= 1);
 }
+
+/// Verifies `engine-server` Milestone 6 WebSocket RPCs (`ws.connect`, `ws.send`, `ws.sendBurst`,
+/// `ws.recv`, `ws.close`) and updated `/health` capabilities against a `tokio-tungstenite` server.
+#[tokio::test]
+async fn daemon_ws_rpc_connect_send_burst_recv_and_close() {
+    // Spawn a real RFC 6455 WebSocket echo server using tokio-tungstenite.
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_target_addr = ws_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((sock, _)) = ws_listener.accept().await {
+            let mut srv = tokio_tungstenite::accept_async(sock).await.unwrap();
+            while let Some(Ok(msg)) = srv.next().await {
+                match msg {
+                    WsMsg::Text(t) => {
+                        let _ = srv.send(WsMsg::Text(format!("echo:{t}").into())).await;
+                    }
+                    WsMsg::Close(_) => break,
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let token = "ws-rpc-token";
+    let (app, _state) = build_app(ServerConfig {
+        auth_token: token.into(),
+        allowed_origins: vec![],
+        sqlite_path: None,
+    })
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let daemon_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = HttpEngineBuilder::new().build().unwrap();
+
+    // 1) /health advertises http3 + websocket enabled.
+    let health = client
+        .get(&format!("http://127.0.0.1:{}/health", daemon_addr.port()))
+        .await
+        .unwrap();
+    let health_json: Value =
+        serde_json::from_slice(&health.response.unwrap().body).unwrap();
+    assert_eq!(health_json["protocols"]["http3"], true);
+    assert_eq!(health_json["protocols"]["websocket"], true);
+
+    // 2) ws.connect
+    let conn_res = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "ws.connect",
+        json!({
+            "target": Target::http("127.0.0.1", ws_target_addr.port()),
+            "path": "/ws/test"
+        }),
+    )
+    .await;
+    let ws_id = conn_res["result"]["wsId"].as_str().unwrap().to_string();
+    assert_eq!(conn_res["result"]["handshake"]["status_code"], 101);
+
+    // 3) ws.send + ws.recv
+    let send_res = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "ws.send",
+        json!({
+            "wsId": ws_id,
+            "frame": { "opcode": 1, "payload": "hello-daemon-ws" }
+        }),
+    )
+    .await;
+    assert_eq!(send_res["result"]["direction"], "send");
+
+    let recv_res = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "ws.recv",
+        json!({ "wsId": ws_id, "timeoutMs": 2000 }),
+    )
+    .await;
+    assert_eq!(recv_res["result"]["frame"]["payload"], "echo:hello-daemon-ws");
+
+    // 4) ws.sendBurst (2 frames) + recv both
+    let burst_res = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "ws.sendBurst",
+        json!({
+            "wsId": ws_id,
+            "frames": [
+                { "opcode": 1, "payload": "b1" },
+                { "opcode": 1, "payload": "b2" }
+            ],
+            "useTcpCork": true
+        }),
+    )
+    .await;
+    assert_eq!(burst_res["result"].as_array().unwrap().len(), 2);
+
+    let r1 = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "ws.recv",
+        json!({ "wsId": ws_id, "timeoutMs": 2000 }),
+    )
+    .await;
+    let r2 = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "ws.recv",
+        json!({ "wsId": ws_id, "timeoutMs": 2000 }),
+    )
+    .await;
+    assert_eq!(r1["result"]["frame"]["payload"], "echo:b1");
+    assert_eq!(r2["result"]["frame"]["payload"], "echo:b2");
+
+    // 5) ws.close
+    let close_res = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "ws.close",
+        json!({ "wsId": ws_id, "code": 1000, "reason": "done" }),
+    )
+    .await;
+    assert_eq!(close_res["result"]["closed"], true);
+}

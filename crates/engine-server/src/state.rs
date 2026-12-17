@@ -17,6 +17,7 @@ use engine_core::{
     SyncStrategy, WorkloadSpec,
 };
 use engine_script::{LuauRuntime, ScriptRuntime};
+use engine_ws::{WsConnectOptions, WsHandshakeInfo, WsSession};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex};
 use ulid::Ulid;
@@ -150,6 +151,8 @@ pub struct ManagedSession {
     pub completed: AtomicU64,
 }
 
+pub type SharedWsSession = Arc<Mutex<Box<dyn WsSession>>>;
+
 pub struct ServerState {
     pub config: ServerConfig,
     pub engine: DefaultHttpEngine,
@@ -159,6 +162,7 @@ pub struct ServerState {
     pub jobs: Mutex<HashMap<String, Arc<JobHandle>>>,
     pub completed_snapshots: Mutex<HashMap<String, JobSnapshot>>,
     pub sessions: Mutex<HashMap<String, Arc<ManagedSession>>>,
+    pub ws_sessions: Mutex<HashMap<String, SharedWsSession>>,
 }
 
 impl ServerState {
@@ -179,7 +183,41 @@ impl ServerState {
             jobs: Mutex::new(HashMap::new()),
             completed_snapshots: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            ws_sessions: Mutex::new(HashMap::new()),
         }))
+    }
+
+    pub async fn open_ws(
+        &self,
+        target: &engine_core::Target,
+        path: &str,
+        ws_opts: WsConnectOptions,
+        conn_opts: engine_core::ConnectOptions,
+    ) -> Result<(String, WsHandshakeInfo), EngineError> {
+        let ws = self
+            .engine
+            .connect_ws(target, path, ws_opts, conn_opts)
+            .await?;
+        let handshake = ws.handshake().clone();
+        let ws_id = format!("ws_{}", Ulid::new());
+        self.ws_sessions
+            .lock()
+            .await
+            .insert(ws_id.clone(), Arc::new(Mutex::new(ws)));
+        Ok((ws_id, handshake))
+    }
+
+    pub async fn get_ws(&self, ws_id: &str) -> Option<SharedWsSession> {
+        self.ws_sessions.lock().await.get(ws_id).cloned()
+    }
+
+    pub async fn close_ws(&self, ws_id: &str, code: u16, reason: &str) -> Result<bool, EngineError> {
+        if let Some(ws) = self.ws_sessions.lock().await.remove(ws_id) {
+            ws.lock().await.close(code, reason).await?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub async fn create_job(&self, mut spec: ScanJobSpec) -> Result<(String, JobSnapshot), EngineError> {

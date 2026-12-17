@@ -23,6 +23,7 @@ engine-transport = { path = "crates/engine-transport" }
 engine-h1 = { path = "crates/engine-h1" }
 engine-h2 = { path = "crates/engine-h2" }
 engine-h3 = { path = "crates/engine-h3" }
+engine-ws = { path = "crates/engine-ws" }
 engine-client = { path = "crates/engine-client" }
 engine-script = { path = "crates/engine-script" }
 

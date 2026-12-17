@@ -13,6 +13,7 @@ use engine_h1::{ConnTimings, H1Connection};
 use engine_h2::{H2ConnTimings, H2Connection};
 use engine_h3::{H3ConnTimings, QuinnH3Connection};
 use engine_transport::{RustlsConnector, TlsConnector, TransportConnector};
+use engine_ws::{WsConnectOptions, WsSession};
 
 use crate::batch::{DefaultRequestBatch, RequestBatch};
 use crate::hooks::{EngineHook, RequestContext, WireDirection};
@@ -41,6 +42,16 @@ pub trait HttpEngine: Send + Sync {
         target: &Target,
         opts: ConnectOptions,
     ) -> Result<Box<dyn PinnedConnection>, EngineError>;
+
+    /// Establish an RFC 6455 WebSocket session via HTTP/1.1 `101 Switching Protocols` handoff,
+    /// reusing all target resolution, SNI, proxy, TLS profile, and scope guardrail settings.
+    async fn connect_ws(
+        &self,
+        target: &Target,
+        path: &str,
+        ws_opts: WsConnectOptions,
+        conn_opts: ConnectOptions,
+    ) -> Result<Box<dyn WsSession>, EngineError>;
 
     fn batch(&self, strategy: SyncStrategy) -> Box<dyn RequestBatch>;
 
@@ -645,6 +656,43 @@ impl HttpEngine for DefaultHttpEngine {
                 )))
             }
         }
+    }
+
+    async fn connect_ws(
+        &self,
+        target: &Target,
+        path: &str,
+        ws_opts: WsConnectOptions,
+        conn_opts: ConnectOptions,
+    ) -> Result<Box<dyn WsSession>, EngineError> {
+        let req_path = if path.is_empty() { "/" } else { path };
+        let full_url = if req_path.starts_with('/') {
+            format!("{}{}", target.origin_url(), req_path)
+        } else {
+            format!("{}/{}", target.origin_url(), req_path)
+        };
+        self.inner
+            .guardrail
+            .check_url_and_safety(&full_url, engine_core::SafetyClass::Safe)?;
+
+        let mut h1_target = target.clone();
+        h1_target.protocol = ProtocolPreference::Http1Only;
+
+        let mut pinned = self.connect(&h1_target, conn_opts).await?;
+        let (upgrade_req, sec_key) = engine_ws::build_upgrade_request(req_path, &ws_opts);
+        let rec = pinned
+            .send(upgrade_req, engine_core::RequestOptions::default())
+            .await?;
+
+        let status = rec.metrics.status_code.unwrap_or(0);
+        if status != 101 {
+            return Err(EngineError::Parse(format!(
+                "WebSocket upgrade failed with HTTP status {status}"
+            )));
+        }
+
+        let upgraded = pinned.into_upgraded_stream().await?;
+        engine_ws::from_upgraded(upgraded, &sec_key, ws_opts)
     }
 
     fn batch(&self, strategy: SyncStrategy) -> Box<dyn RequestBatch> {
