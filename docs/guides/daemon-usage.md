@@ -1,0 +1,82 @@
+# Control-Plane Daemon (JSON-RPC & WebSockets)
+
+`engine-server` wraps `engine-client`, `engine-script`, and `engine-ws` in a lightweight, loopback-bound Axum daemon designed to be driven by a web UI (such as a Caido-style Orchestrator), CLI tools, or autonomous agents.
+
+## Running the Daemon
+
+| Environment Variable | Default | Description |
+| :--- | :--- | :--- |
+| `HTTP_ENGINE_BIND` | `127.0.0.1:7742` | Listen socket address (loopback recommended). |
+| `HTTP_ENGINE_TOKEN` | Random ULID printed at startup | Shared bearer token required on `/rpc` and `/ws`. |
+| `HTTP_ENGINE_DB` | In-memory SQLite | Path to persistent WAL-mode SQLite file. |
+
+```bash
+HTTP_ENGINE_BIND=127.0.0.1:7742 \
+HTTP_ENGINE_TOKEN=dev-secret \
+HTTP_ENGINE_DB=./runs.sqlite \
+cargo run -p engine-server
+```
+
+## HTTP Endpoints
+
+- **`GET /health`** (unauthenticated): Returns daemon version, `scanIrVersion`, enabled protocols (`http1`, `http2`, `http3`, `websocket`), active TLS backend, and supported script languages.
+- **`POST /rpc`** (`Authorization: Bearer <token>`): JSON-RPC 2.0 command endpoint.
+- **`GET /ws`** (`Authorization: Bearer <token>` or `?token=<token>`): Bidirectional WebSocket for real-time event streaming and instant job control.
+
+---
+
+## JSON-RPC 2.0 Method Reference
+
+### Engine & Payloads
+- `engine.capabilities` — Returns supported protocols, TLS backends, HTTP/2 & HTTP/3 profiles, script languages, and criteria kinds.
+- `engine.send` (`{ plan }`) — Executes a single `RequestPlan` and returns the full `ExchangeRecord`.
+- `engine.sendBatch` (`{ strategy, items }`) — Executes a synchronized `RequestBatch` (`Concurrent`, `Paced`, `Http1LastByteSync`, `Http2SinglePacket`, `Http3Burst`).
+- `engine.setRateBudgets` (`{ budgets }`) — Updates engine-wide keyed rate budgets.
+- `payloads.put` (`{ items }`) / `payloads.has` (`{ sha256 }`) — Content-addressed payload store for deduplicating large wordlists across jobs.
+
+### Scan Jobs & Live Control
+- `jobs.create` (`{ spec }`) — Starts a `ScanJobSpec` (`Requests`, `Templated`, `MultiTemplated`, `Batched`, `Flow`, or Luau `Script`) and returns `{ jobId }`.
+- `jobs.list` / `jobs.get` (`{ jobId }`) — Lists active/completed jobs and live `JobSnapshot`s (progress, health, paused slots).
+- `jobs.pause` / `jobs.resume` / `jobs.cancel` (`{ jobId }`) — Live job lifecycle control.
+- `jobs.updateRate` (`{ jobId, rate }`) — Hot-updates RPS and concurrency without restarting the job.
+- `jobs.updateSessionSlot` (`{ jobId, update }`) — Injects refreshed credentials into a paused `SessionSlot` and resumes held requests.
+
+### Interactive HTTP & WebSocket Sessions
+- `sessions.open` (`{ name?, scope?, cookieJar? }`) — Opens a stateful managed HTTP session (for Python/TypeScript drivers or interactive agents).
+- `sessions.send` (`{ sessionId, plan }`) / `sessions.batch` (`{ sessionId, strategy, items }`) / `sessions.close` (`{ sessionId }`).
+- `ws.connect` (`{ target, path, wsOptions?, connectOptions? }`) — Opens a live RFC 6455 WebSocket session (`engine-ws`) through the engine's proxy/TLS/guardrail stack and returns `{ wsId, handshake }`.
+- `ws.send` (`{ wsId, frame }`) — Sends a text, binary, control, or raw WebSocket frame.
+- `ws.sendBurst` (`{ wsId, frames, useTcpCork? }`) — Sends multiple WebSocket frames in one synchronized socket write.
+- `ws.recv` (`{ wsId, timeoutMs? }`) — Reads the next WebSocket frame with nanosecond receive timestamp.
+- `ws.close` (`{ wsId, code?, reason? }`) — Cleanly closes the WebSocket session.
+
+### Results & Evidence Export
+- `results.query` (`{ filter }`) — Paginated, indexed metric queries against `SqliteSink` (filter by `job_id`, `status_code`, `interaction_id`, `state_id`, `is_baseline`, `has_trigger_hits`).
+- `results.getExchange` (`{ exchangeId }`) — Fetches the full stored `ExchangeRecord` JSON.
+- `results.exportHar` (`{ jobId, redaction? }`) — Exports WASMS-canonical HAR 1.2 JSON exchanges with optional cookie/header redaction.
+
+---
+
+## Bidirectional WebSocket Stream (`GET /ws`)
+
+Connect to `ws://127.0.0.1:7742/ws?token=dev-secret` and subscribe to live channels:
+
+```json
+{
+  "type": "subscribe",
+  "jobId": "job_01J...",
+  "channels": ["lifecycle", "safety", "telemetry", "exchanges"],
+  "exchangeMode": "metrics_only"
+}
+```
+
+Issue instant control commands over the same WebSocket without opening another HTTP request:
+
+```json
+{
+  "type": "command",
+  "id": "cmd-1",
+  "method": "jobs.pause",
+  "params": { "jobId": "job_01J..." }
+}
+```

@@ -1,0 +1,26 @@
+[book]
+title = "http-engine Documentation"
+description = "Low-level HTTP/1.1, HTTP/2, HTTP/3 (QUIC), and WebSocket execution engine in Rust"
+authors = ["ryarmst"]
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "target/book"
+create-missing = false
+
+[output.html]
+default-theme = "navy"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/ryarmst/http-scan-engine"
+edit-url-template = "https://github.com/ryarmst/http-scan-engine/edit/main/{path}"
+site-url = "/http-scan-engine/"
+no-section-label = false
+
+[output.html.search]
+enable = true
+limit-results = 30
+use-boolean-and = true
+boost-title = 2
+boost-hierarchy = 1
+boost-paragraph = 1
