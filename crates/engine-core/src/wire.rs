@@ -314,6 +314,33 @@ impl WireRequest {
         self
     }
 
+    /// Reorder headers to match a `ClientFingerprintProfile::default_header_order` (ASCII
+    /// case-insensitive, stable for duplicates and unlisted headers). No-op for `RawBytes`,
+    /// `RawFrames`, empty order lists, or requests with `FixupPolicy::verbatim()`.
+    pub fn apply_header_order(&mut self, order: &[String]) {
+        if order.is_empty() {
+            return;
+        }
+        if let Self::Structured {
+            headers, fixups, ..
+        } = self
+        {
+            if !fixups.update_content_length
+                && !fixups.inject_host_if_missing
+                && !fixups.normalize_crlf
+            {
+                // Verbatim mode: preserve caller's exact header order.
+                return;
+            }
+            headers.sort_by_key(|h| {
+                order
+                    .iter()
+                    .position(|name| h.name.eq_ignore_ascii_case(name.as_bytes()))
+                    .unwrap_or(usize::MAX)
+            });
+        }
+    }
+
     pub fn without_header(mut self, name: &[u8]) -> Self {
         if let Self::Structured { headers, .. } = &mut self {
             headers.retain(|h| !h.name_eq_ignore_ascii_case(name));

@@ -4,10 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+tls-boring = ["dep:boring", "dep:tokio-boring"]
+
 [dependencies]
 engine-core.workspace = true
 async-trait.workspace = true
 base64.workspace = true
+boring = { workspace = true, optional = true }
 bytes.workspace = true
 libc.workspace = true
 rustls.workspace = true
@@ -16,6 +21,7 @@ rustls-pki-types.workspace = true
 sha2.workspace = true
 socket2.workspace = true
 tokio.workspace = true
+tokio-boring = { workspace = true, optional = true }
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
 

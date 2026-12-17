@@ -6,10 +6,12 @@ use async_trait::async_trait;
 use engine_core::{
     apply_derived_fields, ConnectOptions, ConnectionId, ConnectionMetadata, EngineError,
     ExchangeId, ExchangeRecord, MaterializeContext, Protocol, ProtocolPreference, RateBudget,
-    RedirectPolicy, RequestPlan, ScanJobSpec, ScopeGuardrail, SyncStrategy, Target, WireRequest,
+    RedirectPolicy, RequestPlan, ScanJobSpec, Scheme, ScopeGuardrail, SyncStrategy, Target,
+    WireRequest,
 };
 use engine_h1::{ConnTimings, H1Connection};
 use engine_h2::{H2ConnTimings, H2Connection};
+use engine_h3::{H3ConnTimings, QuinnH3Connection};
 use engine_transport::{RustlsConnector, TlsConnector, TransportConnector};
 
 use crate::batch::{DefaultRequestBatch, RequestBatch};
@@ -17,7 +19,9 @@ use crate::hooks::{EngineHook, RequestContext, WireDirection};
 use crate::job_runner::{
     spawn_scan_job, spawn_scan_program, JobHandle, ProgramJobConfig, ScanProgram,
 };
-use crate::pinned::{H1PinnedConnection, H2PinnedConnection, PinnedConnection};
+use crate::pinned::{
+    H1PinnedConnection, H2PinnedConnection, H3PinnedConnection, PinnedConnection,
+};
 use crate::pool::{ConnectionPool, PoolKey, PooledStream};
 use crate::rate::{PayloadStore, RateBudgetManager};
 use crate::sinks::ExchangeSink;
@@ -81,6 +85,12 @@ impl HttpEngineBuilder {
 
     pub fn with_tls_connector(mut self, tls: Arc<dyn TlsConnector>) -> Self {
         self.tls = tls;
+        self
+    }
+
+    #[cfg(feature = "tls-boring")]
+    pub fn with_boring_tls(mut self) -> Self {
+        self.tls = Arc::new(engine_transport::BoringTlsConnector::new());
         self
     }
 
@@ -150,9 +160,6 @@ impl DefaultHttpEngine {
     }
     async fn execute_single_hop(&self, plan: &RequestPlan) -> Result<ExchangeRecord, EngineError> {
         let effective_proto = plan.options.protocol.unwrap_or(plan.target.protocol);
-        if effective_proto == ProtocolPreference::Http3Only {
-            return Err(engine_h3::unsupported_error());
-        }
 
         // Enforce scope allowlist/excludes + SafetyClass ceiling pre-send.
         let url = plan.effective_url();
@@ -161,7 +168,7 @@ impl DefaultHttpEngine {
             .check_url_and_safety(&url, plan.options.safety_class)?;
 
         // Materialize post-insertion derived fields if present.
-        let materialized_req = if plan.derived_fields.is_empty() {
+        let mut materialized_req = if plan.derived_fields.is_empty() {
             plan.request.clone()
         } else {
             apply_derived_fields(
@@ -170,6 +177,9 @@ impl DefaultHttpEngine {
                 &MaterializeContext::default(),
             )?
         };
+        if let Some(fp) = &plan.options.client_fingerprint {
+            materialized_req.apply_header_order(&fp.default_header_order);
+        }
 
         let mut dial_target = plan.target.clone();
         dial_target.protocol = effective_proto;
@@ -184,6 +194,11 @@ impl DefaultHttpEngine {
             .client_fingerprint
             .as_ref()
             .map(|f| f.http2.clone());
+        let effective_h3 = plan
+            .options
+            .client_fingerprint
+            .as_ref()
+            .map(|f| f.http3.clone());
 
         let pool_key = PoolKey::from_target(
             &dial_target,
@@ -191,9 +206,10 @@ impl DefaultHttpEngine {
             plan.options.proxy.as_ref(),
             effective_tls.as_ref(),
             effective_h2.as_ref(),
+            effective_h3.as_ref(),
         );
 
-        // Try reusing a pooled idle keep-alive connection (H1 or H2) first.
+        // Try reusing a pooled idle keep-alive connection (H1, H2, or H3) first.
         if let Some(pooled) = self.inner.pool.checkout(&pool_key).await {
             match pooled.stream {
                 PooledStream::H1(mut h1) => {
@@ -263,17 +279,99 @@ impl DefaultHttpEngine {
                         Err(e) => return Err(e),
                     }
                 }
+                PooledStream::H3(h3) => {
+                    match h3
+                        .send_request(
+                            &materialized_req,
+                            &dial_target,
+                            &plan.options,
+                            true,
+                            H3ConnTimings::default(),
+                        )
+                        .await
+                    {
+                        Ok(out) => {
+                            let mut meta = pooled.meta.clone();
+                            meta.stream_id = Some(out.stream_id);
+                            if h3.is_healthy() {
+                                self.inner
+                                    .pool
+                                    .checkin(pool_key, PooledStream::H3(h3), pooled.meta)
+                                    .await;
+                            }
+                            return Ok(self
+                                .build_record(
+                                    plan,
+                                    out.sent_request,
+                                    out.response,
+                                    out.metrics,
+                                    meta,
+                                )
+                                .await);
+                        }
+                        Err(EngineError::ConnectionClosed(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
             }
         }
 
-        // Dial fresh connection.
+        // Dial fresh connection (QUIC/HTTP/3 or TCP/H1/H2).
         let connect_opts = ConnectOptions {
             timeouts: plan.options.timeouts.clone(),
             tls_profile: effective_tls,
             http2_profile: effective_h2.clone(),
+            http3_profile: effective_h3,
             proxy: plan.options.proxy.clone(),
             socket_opts: plan.options.socket_opts.clone(),
         };
+
+        if effective_proto == ProtocolPreference::Http3Only {
+            if dial_target.scheme != Scheme::Https {
+                return Err(engine_h3::unsupported_error());
+            }
+            let (h3, h3_meta) = QuinnH3Connection::connect(&dial_target, &connect_opts).await?;
+            let meta = ConnectionMetadata {
+                connection_id: ConnectionPool::new_connection_id(),
+                reused: false,
+                protocol: Protocol::Http3,
+                local_addr: h3_meta.local_addr,
+                remote_addr: h3_meta.remote_addr,
+                tls: Some(h3_meta.tls),
+                stream_id: None,
+            };
+            let conn_timings = H3ConnTimings {
+                queue_wait: Duration::ZERO,
+                dns: h3_meta.dns_duration,
+                quic_handshake: Some(h3_meta.quic_handshake_duration),
+            };
+            let out = h3
+                .send_request(
+                    &materialized_req,
+                    &dial_target,
+                    &plan.options,
+                    false,
+                    conn_timings,
+                )
+                .await?;
+            let mut rec_meta = meta.clone();
+            rec_meta.stream_id = Some(out.stream_id);
+            if h3.is_healthy() {
+                self.inner
+                    .pool
+                    .checkin(pool_key, PooledStream::H3(h3), meta)
+                    .await;
+            }
+            return Ok(self
+                .build_record(
+                    plan,
+                    out.sent_request,
+                    out.response,
+                    out.metrics,
+                    rec_meta,
+                )
+                .await);
+        }
         let connected = self
             .inner
             .connector
@@ -474,7 +572,31 @@ impl HttpEngine for DefaultHttpEngine {
         opts: ConnectOptions,
     ) -> Result<Box<dyn PinnedConnection>, EngineError> {
         if target.protocol == ProtocolPreference::Http3Only {
-            return Err(engine_h3::unsupported_error());
+            if target.scheme != Scheme::Https {
+                return Err(engine_h3::unsupported_error());
+            }
+            let (h3, h3_meta) = QuinnH3Connection::connect(target, &opts).await?;
+            let meta = ConnectionMetadata {
+                connection_id: ConnectionId::new(),
+                reused: false,
+                protocol: Protocol::Http3,
+                local_addr: h3_meta.local_addr,
+                remote_addr: h3_meta.remote_addr,
+                tls: Some(h3_meta.tls),
+                stream_id: None,
+            };
+            let conn_timings = H3ConnTimings {
+                queue_wait: Duration::ZERO,
+                dns: h3_meta.dns_duration,
+                quic_handshake: Some(h3_meta.quic_handshake_duration),
+            };
+            return Ok(Box::new(H3PinnedConnection::new(
+                target.clone(),
+                h3,
+                meta,
+                conn_timings,
+                self.inner.guardrail.clone(),
+            )));
         }
 
         let connected = self.inner.connector.connect(target, &opts, None).await?;

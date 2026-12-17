@@ -3,11 +3,12 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use engine_core::{
-    ConnectionId, ConnectionMetadata, Http2Profile, ProtocolPreference, ProxyConfig, Scheme,
-    Target, TlsProfile,
+    ConnectionId, ConnectionMetadata, Http2Profile, Http3Profile, ProtocolPreference, ProxyConfig,
+    Scheme, Target, TlsProfile,
 };
 use engine_h1::H1Connection;
 use engine_h2::H2Connection;
+use engine_h3::QuinnH3Connection;
 use tokio::sync::Mutex;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -21,6 +22,7 @@ pub struct PoolKey {
     pub proxy_key: Option<String>,
     pub tls_key: Option<String>,
     pub h2_key: Option<String>,
+    pub h3_key: Option<String>,
 }
 
 impl PoolKey {
@@ -30,18 +32,21 @@ impl PoolKey {
         proxy: Option<&ProxyConfig>,
         tls: Option<&TlsProfile>,
         h2: Option<&Http2Profile>,
+        h3: Option<&Http3Profile>,
     ) -> Self {
         let proxy_key = proxy.map(|p| format!("{p:?}"));
         let tls_key = tls.map(|t| {
             format!(
-                "{}:{}:{:?}:{:?}",
+                "{}:{}:{:?}:{:?}:{:?}",
                 t.danger_accept_invalid_certs,
                 t.extra_root_certs_pem.len(),
                 t.alpn_protocols,
-                t.impersonate_preset
+                t.impersonate_preset,
+                t.fingerprint
             )
         });
         let h2_key = h2.map(|p| format!("{p:?}"));
+        let h3_key = h3.map(|p| format!("{p:?}"));
         Self {
             scheme: target.scheme,
             host: target.host.clone(),
@@ -52,6 +57,7 @@ impl PoolKey {
             proxy_key,
             tls_key,
             h2_key,
+            h3_key,
         }
     }
 }
@@ -59,6 +65,7 @@ impl PoolKey {
 pub enum PooledStream {
     H1(H1Connection),
     H2(H2Connection),
+    H3(QuinnH3Connection),
 }
 
 impl PooledStream {
@@ -66,6 +73,7 @@ impl PooledStream {
         match self {
             PooledStream::H1(c) => !c.is_closed(),
             PooledStream::H2(c) => c.is_healthy(),
+            PooledStream::H3(c) => c.is_healthy(),
         }
     }
 }

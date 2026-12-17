@@ -420,6 +420,11 @@ async fn run_step_list(
                                         .client_fingerprint
                                         .as_ref()
                                         .map(|f| f.http2.clone()),
+                                    http3_profile: req_plan
+                                        .options
+                                        .client_fingerprint
+                                        .as_ref()
+                                        .map(|f| f.http3.clone()),
                                     proxy: req_plan.options.proxy.clone(),
                                     socket_opts: req_plan.options.socket_opts.clone(),
                                 },

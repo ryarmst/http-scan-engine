@@ -225,6 +225,7 @@ async fn h2_https_alpn_chrome_profile_and_pool_reuse() {
         name: "chrome".into(),
         tls: tls_profile_with_root_pem(cert_pem),
         http2: Http2Profile::chrome(),
+        http3: Default::default(),
         default_header_order: Vec::new(),
     };
     let opts = RequestOptions {

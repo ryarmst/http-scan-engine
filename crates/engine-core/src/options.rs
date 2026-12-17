@@ -46,7 +46,53 @@ pub struct ClientCertConfig {
     pub private_key_pem: Vec<u8>,
 }
 
-/// Pluggable TLS configuration designed for both `rustls` and future BoringSSL impersonation.
+/// TLS protocol version bound for browser impersonation profiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsVersionBound {
+    Tls12,
+    Tls13,
+}
+
+/// Low-level TLS ClientHello fingerprint specification used by `BoringTlsConnector` (`tls-boring`)
+/// and best-effort ClientHello customization in `RustlsConnector`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TlsFingerprintSpec {
+    #[serde(default)]
+    pub min_version: Option<TlsVersionBound>,
+    #[serde(default)]
+    pub max_version: Option<TlsVersionBound>,
+    /// Ordered TLS 1.3 + TLS 1.2 cipher suite names (IANA / OpenSSL naming).
+    #[serde(default)]
+    pub cipher_suites: Vec<String>,
+    /// Ordered named elliptic curves / key-exchange groups (e.g. `X25519`, `P256`, `P384`).
+    #[serde(default)]
+    pub curves: Vec<String>,
+    /// Ordered signature algorithms (BoringSSL `set_sigalgs_list` format).
+    #[serde(default)]
+    pub sigalgs: Vec<String>,
+    /// Enable TLS GREASE values (RFC 8701) in ClientHello (BoringSSL).
+    #[serde(default)]
+    pub grease: bool,
+    /// Enable random TLS extension permutation (Chrome 110+, BoringSSL).
+    #[serde(default)]
+    pub permute_extensions: bool,
+    /// Certificate compression algorithms (`brotli`, `zlib`, `zstd`, BoringSSL).
+    #[serde(default)]
+    pub cert_compression: Vec<String>,
+    /// Advertise ALPS (Application-Layer Protocol Settings) extension (Chrome, BoringSSL).
+    #[serde(default)]
+    pub alps: bool,
+    /// Enable TLS session tickets.
+    #[serde(default = "default_true_opt")]
+    pub session_tickets: bool,
+}
+
+fn default_true_opt() -> bool {
+    true
+}
+
+/// Pluggable TLS configuration designed for both `rustls` and BoringSSL impersonation (`tls-boring`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TlsProfile {
     /// Skip certificate chain verification (useful for local/staging self-signed targets).
@@ -61,9 +107,155 @@ pub struct TlsProfile {
     /// Optional client certificate for mTLS.
     #[serde(default)]
     pub client_cert: Option<ClientCertConfig>,
-    /// Named browser TLS impersonation preset (honored once `tls-boring` is enabled in M5).
+    /// Named browser TLS impersonation preset (`chrome`, `firefox`, `safari`).
     #[serde(default)]
     pub impersonate_preset: Option<String>,
+    /// Explicit low-level TLS ClientHello fingerprint overrides.
+    #[serde(default)]
+    pub fingerprint: Option<TlsFingerprintSpec>,
+}
+
+impl TlsProfile {
+    /// Chrome-like TLS 1.2/1.3 profile (AES-128-GCM first, X25519 -> P256 -> P384, GREASE + extension permutation).
+    pub fn chrome() -> Self {
+        Self {
+            impersonate_preset: Some("chrome".into()),
+            alpn_protocols: Some(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
+            fingerprint: Some(TlsFingerprintSpec {
+                min_version: Some(TlsVersionBound::Tls12),
+                max_version: Some(TlsVersionBound::Tls13),
+                cipher_suites: vec![
+                    "TLS_AES_128_GCM_SHA256".into(),
+                    "TLS_AES_256_GCM_SHA384".into(),
+                    "TLS_CHACHA20_POLY1305_SHA256".into(),
+                    "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256".into(),
+                    "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into(),
+                    "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384".into(),
+                    "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384".into(),
+                    "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256".into(),
+                    "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256".into(),
+                ],
+                curves: vec!["X25519".into(), "P256".into(), "P384".into()],
+                sigalgs: vec![
+                    "ecdsa_secp256r1_sha256".into(),
+                    "rsa_pss_rsae_sha256".into(),
+                    "rsa_pkcs1_sha256".into(),
+                    "ecdsa_secp384r1_sha384".into(),
+                    "rsa_pss_rsae_sha384".into(),
+                    "rsa_pkcs1_sha384".into(),
+                    "rsa_pss_rsae_sha512".into(),
+                    "rsa_pkcs1_sha512".into(),
+                ],
+                grease: true,
+                permute_extensions: true,
+                cert_compression: vec!["brotli".into()],
+                alps: true,
+                session_tickets: true,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Firefox-like TLS 1.2/1.3 profile (AES-128-GCM -> ChaCha20 -> AES-256-GCM, X25519 -> P256 -> P384, no GREASE).
+    pub fn firefox() -> Self {
+        Self {
+            impersonate_preset: Some("firefox".into()),
+            alpn_protocols: Some(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
+            fingerprint: Some(TlsFingerprintSpec {
+                min_version: Some(TlsVersionBound::Tls12),
+                max_version: Some(TlsVersionBound::Tls13),
+                cipher_suites: vec![
+                    "TLS_AES_128_GCM_SHA256".into(),
+                    "TLS_CHACHA20_POLY1305_SHA256".into(),
+                    "TLS_AES_256_GCM_SHA384".into(),
+                    "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256".into(),
+                    "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into(),
+                    "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256".into(),
+                    "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256".into(),
+                    "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384".into(),
+                    "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384".into(),
+                ],
+                curves: vec!["X25519".into(), "P256".into(), "P384".into()],
+                sigalgs: vec![
+                    "ecdsa_secp256r1_sha256".into(),
+                    "ecdsa_secp384r1_sha384".into(),
+                    "rsa_pss_rsae_sha256".into(),
+                    "rsa_pss_rsae_sha384".into(),
+                    "rsa_pss_rsae_sha512".into(),
+                    "rsa_pkcs1_sha256".into(),
+                    "rsa_pkcs1_sha384".into(),
+                    "rsa_pkcs1_sha512".into(),
+                ],
+                grease: false,
+                permute_extensions: false,
+                cert_compression: vec!["zlib".into(), "brotli".into()],
+                alps: false,
+                session_tickets: true,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Safari-like TLS 1.2/1.3 profile (TLS 1.3 AES-256-GCM / ChaCha20 / AES-128-GCM, X25519 -> P256 -> P384, GREASE).
+    pub fn safari() -> Self {
+        Self {
+            impersonate_preset: Some("safari".into()),
+            alpn_protocols: Some(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
+            fingerprint: Some(TlsFingerprintSpec {
+                min_version: Some(TlsVersionBound::Tls12),
+                max_version: Some(TlsVersionBound::Tls13),
+                cipher_suites: vec![
+                    "TLS_AES_256_GCM_SHA384".into(),
+                    "TLS_CHACHA20_POLY1305_SHA256".into(),
+                    "TLS_AES_128_GCM_SHA256".into(),
+                    "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384".into(),
+                    "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256".into(),
+                    "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256".into(),
+                    "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384".into(),
+                    "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256".into(),
+                    "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256".into(),
+                ],
+                curves: vec!["X25519".into(), "P256".into(), "P384".into()],
+                sigalgs: vec![
+                    "ecdsa_secp256r1_sha256".into(),
+                    "rsa_pss_rsae_sha256".into(),
+                    "rsa_pkcs1_sha256".into(),
+                    "ecdsa_secp384r1_sha384".into(),
+                    "rsa_pss_rsae_sha384".into(),
+                    "rsa_pkcs1_sha384".into(),
+                    "rsa_pss_rsae_sha512".into(),
+                    "rsa_pkcs1_sha512".into(),
+                ],
+                grease: true,
+                permute_extensions: false,
+                cert_compression: vec!["zlib".into()],
+                alps: false,
+                session_tickets: true,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Resolve a named browser preset (`chrome`, `firefox`, `safari`), case-insensitive.
+    pub fn from_preset(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "chrome" | "chromium" => Some(Self::chrome()),
+            "firefox" => Some(Self::firefox()),
+            "safari" => Some(Self::safari()),
+            _ => None,
+        }
+    }
+
+    /// Resolve effective `TlsFingerprintSpec` from explicit `fingerprint` or `impersonate_preset`.
+    pub fn effective_fingerprint(&self) -> Option<TlsFingerprintSpec> {
+        if let Some(fp) = &self.fingerprint {
+            return Some(fp.clone());
+        }
+        self.impersonate_preset
+            .as_deref()
+            .and_then(Self::from_preset)
+            .and_then(|p| p.fingerprint)
+    }
 }
 
 /// Pseudo-header ordering for HTTP/2 fingerprinting (e.g. Chrome `m,a,s,p` vs Firefox `m,p,a,s`).
@@ -168,14 +360,164 @@ impl Http2Profile {
     }
 }
 
-/// Composite browser fingerprint profile (TLS + HTTP/2 SETTINGS + default header ordering).
+/// Low-level HTTP/3 wire profile controlling initial control-stream `SETTINGS`,
+/// QPACK table limits, and QUIC DATAGRAM advertisement (RFC 9114 / RFC 9297).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Http3Profile {
+    /// Ordered `(setting_id, value)` pairs sent on the unidirectional HTTP/3 control stream.
+    pub initial_settings: Vec<(u64, u64)>,
+    /// Enable RFC 9221 / RFC 9297 QUIC DATAGRAM transport extension.
+    pub enable_datagrams: bool,
+    /// Optional GREASE setting/frame injection for browser-like HTTP/3 fingerprinting.
+    pub send_grease_setting: bool,
+}
+
+impl Default for Http3Profile {
+    fn default() -> Self {
+        Self {
+            initial_settings: vec![
+                (0x01, 0),      // SETTINGS_QPACK_MAX_TABLE_CAPACITY (static-only zero blocking)
+                (0x06, 262144), // SETTINGS_MAX_FIELD_SECTION_SIZE
+                (0x07, 0),      // SETTINGS_QPACK_BLOCKED_STREAMS
+                (0x33, 1),      // SETTINGS_H3_DATAGRAM
+            ],
+            enable_datagrams: true,
+            send_grease_setting: false,
+        }
+    }
+}
+
+impl Http3Profile {
+    pub fn chrome() -> Self {
+        Self {
+            initial_settings: vec![
+                (0x01, 0),
+                (0x06, 262144),
+                (0x07, 0),
+                (0x33, 1),
+            ],
+            enable_datagrams: true,
+            send_grease_setting: true,
+        }
+    }
+
+    pub fn firefox() -> Self {
+        Self {
+            initial_settings: vec![
+                (0x01, 0),
+                (0x06, 65536),
+                (0x07, 0),
+                (0x33, 1),
+            ],
+            enable_datagrams: true,
+            send_grease_setting: false,
+        }
+    }
+
+    pub fn safari() -> Self {
+        Self {
+            initial_settings: vec![
+                (0x06, 131072),
+                (0x33, 1),
+            ],
+            enable_datagrams: true,
+            send_grease_setting: true,
+        }
+    }
+}
+
+/// Composite browser fingerprint profile (TLS + HTTP/2 SETTINGS + HTTP/3 SETTINGS + default header ordering).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientFingerprintProfile {
     pub name: String,
     pub tls: TlsProfile,
     #[serde(default)]
     pub http2: Http2Profile,
+    #[serde(default)]
+    pub http3: Http3Profile,
     pub default_header_order: Vec<String>,
+}
+
+impl ClientFingerprintProfile {
+    /// Built-in Chrome composite browser fingerprint (TLS + HTTP/2 + HTTP/3 + header order).
+    pub fn chrome() -> Self {
+        Self {
+            name: "chrome".into(),
+            tls: TlsProfile::chrome(),
+            http2: Http2Profile::chrome(),
+            http3: Http3Profile::chrome(),
+            default_header_order: vec![
+                "host".into(),
+                "sec-ch-ua".into(),
+                "sec-ch-ua-mobile".into(),
+                "sec-ch-ua-platform".into(),
+                "upgrade-insecure-requests".into(),
+                "user-agent".into(),
+                "accept".into(),
+                "sec-fetch-site".into(),
+                "sec-fetch-mode".into(),
+                "sec-fetch-user".into(),
+                "sec-fetch-dest".into(),
+                "accept-encoding".into(),
+                "accept-language".into(),
+                "cookie".into(),
+            ],
+        }
+    }
+
+    /// Built-in Firefox composite browser fingerprint (TLS + HTTP/2 + HTTP/3 + header order).
+    pub fn firefox() -> Self {
+        Self {
+            name: "firefox".into(),
+            tls: TlsProfile::firefox(),
+            http2: Http2Profile::firefox(),
+            http3: Http3Profile::firefox(),
+            default_header_order: vec![
+                "host".into(),
+                "user-agent".into(),
+                "accept".into(),
+                "accept-language".into(),
+                "accept-encoding".into(),
+                "referer".into(),
+                "cookie".into(),
+                "upgrade-insecure-requests".into(),
+                "sec-fetch-dest".into(),
+                "sec-fetch-mode".into(),
+                "sec-fetch-site".into(),
+            ],
+        }
+    }
+
+    /// Built-in Safari composite browser fingerprint (TLS + HTTP/2 + HTTP/3 + header order).
+    pub fn safari() -> Self {
+        Self {
+            name: "safari".into(),
+            tls: TlsProfile::safari(),
+            http2: Http2Profile::safari(),
+            http3: Http3Profile::safari(),
+            default_header_order: vec![
+                "host".into(),
+                "accept".into(),
+                "sec-fetch-site".into(),
+                "cookie".into(),
+                "sec-fetch-dest".into(),
+                "accept-language".into(),
+                "sec-fetch-mode".into(),
+                "user-agent".into(),
+                "accept-encoding".into(),
+            ],
+        }
+    }
+
+    /// Resolve a named browser preset (`chrome`, `firefox`, `safari`), case-insensitive.
+    pub fn from_preset(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "chrome" | "chromium" => Some(Self::chrome()),
+            "firefox" => Some(Self::firefox()),
+            "safari" => Some(Self::safari()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,6 +698,8 @@ pub struct ConnectOptions {
     pub timeouts: TimeoutConfig,
     pub tls_profile: Option<TlsProfile>,
     pub http2_profile: Option<Http2Profile>,
+    #[serde(default)]
+    pub http3_profile: Option<Http3Profile>,
     pub proxy: Option<ProxyConfig>,
     pub socket_opts: SocketOptions,
 }

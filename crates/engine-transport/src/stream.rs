@@ -16,6 +16,8 @@ use crate::clock::mono_now_ns;
 pub enum TransportStream {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
+    #[cfg(feature = "tls-boring")]
+    BoringTls(Box<tokio_boring::SslStream<TcpStream>>),
 }
 
 impl TransportStream {
@@ -23,6 +25,8 @@ impl TransportStream {
         match self {
             TransportStream::Plain(s) => s,
             TransportStream::Tls(s) => s.get_ref().0,
+            #[cfg(feature = "tls-boring")]
+            TransportStream::BoringTls(s) => s.get_ref(),
         }
     }
 
@@ -79,6 +83,8 @@ impl AsyncRead for TransportStream {
         match self.get_mut() {
             TransportStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
             TransportStream::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            #[cfg(feature = "tls-boring")]
+            TransportStream::BoringTls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
         }
     }
 }
@@ -92,6 +98,8 @@ impl AsyncWrite for TransportStream {
         match self.get_mut() {
             TransportStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
             TransportStream::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            #[cfg(feature = "tls-boring")]
+            TransportStream::BoringTls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
         }
     }
 
@@ -99,6 +107,8 @@ impl AsyncWrite for TransportStream {
         match self.get_mut() {
             TransportStream::Plain(s) => Pin::new(s).poll_flush(cx),
             TransportStream::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            #[cfg(feature = "tls-boring")]
+            TransportStream::BoringTls(s) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
 
@@ -106,6 +116,8 @@ impl AsyncWrite for TransportStream {
         match self.get_mut() {
             TransportStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
             TransportStream::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            #[cfg(feature = "tls-boring")]
+            TransportStream::BoringTls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }
 }

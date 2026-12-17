@@ -1,5 +1,7 @@
 //! Low-level TCP/UDP sockets, DNS override, pluggable TLS, proxy tunneling, and timing instrumentation.
 
+#[cfg(feature = "tls-boring")]
+pub mod boring_tls;
 pub mod clock;
 pub mod proxy;
 pub mod stream;
@@ -15,9 +17,14 @@ use engine_core::{
     TlsProfile,
 };
 
+#[cfg(feature = "tls-boring")]
+pub use boring_tls::BoringTlsConnector;
 pub use clock::mono_now_ns;
 pub use stream::{ExchangeIoMetrics, InstrumentedStream, TransportStream, UpgradedStream};
-pub use tls::{RustlsConnector, TlsConnector};
+pub use tls::{
+    build_rustls_client_config, parse_client_hello, ParsedClientHello, RustlsConnector,
+    TlsConnector,
+};
 
 pub struct ConnectedTransport {
     pub stream: InstrumentedStream,
@@ -218,5 +225,53 @@ mod tests {
 
         let seen_sni = srv.await.unwrap();
         assert_eq!(seen_sni.as_deref(), Some("custom-sni.test"));
+    }
+
+    #[tokio::test]
+    async fn browser_tls_presets_emit_distinct_client_hello_wire_fingerprints() {
+        async fn capture_client_hello(profile: TlsProfile) -> ParsedClientHello {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let cap = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                parse_client_hello(&buf[..n]).expect("valid TLS ClientHello")
+            });
+
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let connector = RustlsConnector::new();
+            let _ = connector
+                .connect(
+                    stream,
+                    "fp.local.test",
+                    &[b"h2".to_vec(), b"http/1.1".to_vec()],
+                    &profile,
+                    Duration::from_secs(2),
+                )
+                .await;
+
+            cap.await.unwrap()
+        }
+
+        let chrome = capture_client_hello(TlsProfile::chrome()).await;
+        let firefox = capture_client_hello(TlsProfile::firefox()).await;
+        let safari = capture_client_hello(TlsProfile::safari()).await;
+
+        assert_eq!(chrome.sni.as_deref(), Some("fp.local.test"));
+        assert_eq!(chrome.alpn, vec!["h2", "http/1.1"]);
+
+        // Chrome: TLS_AES_128_GCM_SHA256 (0x1301) -> TLS_AES_256_GCM_SHA384 (0x1302) -> ChaCha20 (0x1303)
+        assert_eq!(&chrome.cipher_suites[..3], &[0x1301, 0x1302, 0x1303]);
+        // Firefox: TLS_AES_128_GCM_SHA256 (0x1301) -> ChaCha20 (0x1303) -> TLS_AES_256_GCM_SHA384 (0x1302)
+        assert_eq!(&firefox.cipher_suites[..3], &[0x1301, 0x1303, 0x1302]);
+        // Safari: TLS_AES_256_GCM_SHA384 (0x1302) -> ChaCha20 (0x1303) -> TLS_AES_128_GCM_SHA256 (0x1301)
+        assert_eq!(&safari.cipher_suites[..3], &[0x1302, 0x1303, 0x1301]);
+        assert_ne!(chrome.cipher_suites, firefox.cipher_suites);
+        assert_ne!(chrome.cipher_suites, safari.cipher_suites);
+
+        // Verify supported groups start with X25519 (0x001d), P256 (0x0017), P384 (0x0018).
+        assert_eq!(&chrome.supported_groups[..3], &[0x001d, 0x0017, 0x0018]);
     }
 }

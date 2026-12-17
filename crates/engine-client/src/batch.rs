@@ -11,6 +11,7 @@ use engine_core::{
 };
 use engine_h1::{serialize_request, split_tail, ConnTimings, H1Connection};
 use engine_h2::{H2ConnTimings, H2Connection, StagedH2Stream};
+use engine_h3::{H3ConnTimings, QuinnH3Connection, StagedH3Stream};
 use engine_transport::TransportConnector;
 use tokio::sync::{Barrier, Semaphore};
 
@@ -55,6 +56,14 @@ struct StagedH2Batch {
     streams: Vec<StagedH2Stream>,
 }
 
+struct StagedH3Batch {
+    conn: QuinnH3Connection,
+    meta: ConnectionMetadata,
+    conn_timings: H3ConnTimings,
+    plans: Vec<RequestPlan>,
+    streams: Vec<StagedH3Stream>,
+}
+
 pub struct DefaultRequestBatch {
     batch_id: BatchId,
     strategy: SyncStrategy,
@@ -64,6 +73,7 @@ pub struct DefaultRequestBatch {
     queued: Vec<QueuedItem>,
     staged_h1: Option<Vec<StagedH1Item>>,
     staged_h2: Option<StagedH2Batch>,
+    staged_h3: Option<StagedH3Batch>,
 }
 
 impl DefaultRequestBatch {
@@ -82,6 +92,7 @@ impl DefaultRequestBatch {
             queued: Vec::new(),
             staged_h1: None,
             staged_h2: None,
+            staged_h3: None,
         }
     }
 
@@ -158,7 +169,7 @@ impl RequestBatch for DefaultRequestBatch {
                     let url = item.plan.effective_url();
                     self.guardrail
                         .check_url_and_safety(&url, item.plan.options.safety_class)?;
-                    let materialized = if item.plan.derived_fields.is_empty() {
+                    let mut materialized = if item.plan.derived_fields.is_empty() {
                         item.plan.request.clone()
                     } else {
                         apply_derived_fields(
@@ -167,6 +178,9 @@ impl RequestBatch for DefaultRequestBatch {
                             &MaterializeContext::default(),
                         )?
                     };
+                    if let Some(fp) = &item.plan.options.client_fingerprint {
+                        materialized.apply_header_order(&fp.default_header_order);
+                    }
                     prepared_items.push((
                         materialized,
                         item.plan.target.clone(),
@@ -198,6 +212,7 @@ impl RequestBatch for DefaultRequestBatch {
                     timeouts: first.options.timeouts.clone(),
                     tls_profile,
                     http2_profile: Some(h2_profile.clone()),
+                    http3_profile: None,
                     proxy: first.options.proxy.clone(),
                     socket_opts: first.options.socket_opts.clone(),
                 };
@@ -248,7 +263,95 @@ impl RequestBatch for DefaultRequestBatch {
                 })
             }
             SyncStrategy::Http3Burst => {
-                return Err(engine_h3::unsupported_error());
+                let items: Vec<QueuedItem> = std::mem::take(&mut self.queued);
+                if items.is_empty() {
+                    return Ok(BatchPrepareReport {
+                        batch_id: self.batch_id,
+                        staged_count: 0,
+                        prepare_duration: start.elapsed(),
+                    });
+                }
+
+                let mut prepared_items = Vec::with_capacity(items.len());
+                let mut plans = Vec::with_capacity(items.len());
+                for item in items {
+                    let url = item.plan.effective_url();
+                    self.guardrail
+                        .check_url_and_safety(&url, item.plan.options.safety_class)?;
+                    let mut materialized = if item.plan.derived_fields.is_empty() {
+                        item.plan.request.clone()
+                    } else {
+                        apply_derived_fields(
+                            item.plan.request.clone(),
+                            &item.plan.derived_fields,
+                            &MaterializeContext::default(),
+                        )?
+                    };
+                    if let Some(fp) = &item.plan.options.client_fingerprint {
+                        materialized.apply_header_order(&fp.default_header_order);
+                    }
+                    prepared_items.push((
+                        materialized,
+                        item.plan.target.clone(),
+                        item.plan.options.clone(),
+                    ));
+                    plans.push(item.plan);
+                }
+
+                let first = &plans[0];
+                if first.target.scheme != Scheme::Https {
+                    return Err(engine_h3::unsupported_error());
+                }
+                let tls_profile = first
+                    .options
+                    .tls_profile
+                    .clone()
+                    .or_else(|| first.options.client_fingerprint.as_ref().map(|f| f.tls.clone()));
+                let h3_profile = first
+                    .options
+                    .client_fingerprint
+                    .as_ref()
+                    .map(|f| f.http3.clone());
+                let connect_opts = ConnectOptions {
+                    timeouts: first.options.timeouts.clone(),
+                    tls_profile,
+                    http2_profile: None,
+                    http3_profile: h3_profile,
+                    proxy: first.options.proxy.clone(),
+                    socket_opts: first.options.socket_opts.clone(),
+                };
+
+                let (h3, h3_meta) = QuinnH3Connection::connect(&first.target, &connect_opts).await?;
+                let meta = ConnectionMetadata {
+                    connection_id: ConnectionId::new(),
+                    reused: false,
+                    protocol: Protocol::Http3,
+                    local_addr: h3_meta.local_addr,
+                    remote_addr: h3_meta.remote_addr,
+                    tls: Some(h3_meta.tls),
+                    stream_id: None,
+                };
+                let conn_timings = H3ConnTimings {
+                    queue_wait: Duration::ZERO,
+                    dns: h3_meta.dns_duration,
+                    quic_handshake: Some(h3_meta.quic_handshake_duration),
+                };
+
+                let streams = h3.stage_burst(&prepared_items).await?;
+                let staged_count = streams.len();
+                self.staged_h3 = Some(StagedH3Batch {
+                    conn: h3,
+                    meta,
+                    conn_timings,
+                    plans,
+                    streams,
+                });
+
+                Ok(BatchPrepareReport {
+                    batch_id: self.batch_id,
+                    staged_count,
+                    prepare_duration: start.elapsed(),
+                })
             }
             SyncStrategy::Concurrent { .. } | SyncStrategy::Paced { .. } => {
                 return Ok(BatchPrepareReport {
@@ -273,7 +376,7 @@ impl RequestBatch for DefaultRequestBatch {
                         let url = item.plan.effective_url();
                         guardrail.check_url_and_safety(&url, item.plan.options.safety_class)?;
 
-                        let materialized = if item.plan.derived_fields.is_empty() {
+                        let mut materialized = if item.plan.derived_fields.is_empty() {
                             item.plan.request.clone()
                         } else {
                             apply_derived_fields(
@@ -282,14 +385,24 @@ impl RequestBatch for DefaultRequestBatch {
                                 &MaterializeContext::default(),
                             )?
                         };
+                        if let Some(fp) = &item.plan.options.client_fingerprint {
+                            materialized.apply_header_order(&fp.default_header_order);
+                        }
 
                         let full_wire = serialize_request(&materialized, &item.plan.target)?;
                         let (prefix, tail) = split_tail(&full_wire, tail_bytes);
 
                         let connect_opts = ConnectOptions {
                             timeouts: item.plan.options.timeouts.clone(),
-                            tls_profile: item.plan.options.tls_profile.clone(),
+                            tls_profile: item.plan.options.tls_profile.clone().or_else(|| {
+                                item.plan
+                                    .options
+                                    .client_fingerprint
+                                    .as_ref()
+                                    .map(|f| f.tls.clone())
+                            }),
                             http2_profile: None,
+                            http3_profile: None,
                             proxy: item.plan.options.proxy.clone(),
                             socket_opts: item.plan.options.socket_opts.clone(),
                         };
@@ -416,7 +529,64 @@ impl RequestBatch for DefaultRequestBatch {
                     ttfb_spread,
                 })
             }
-            SyncStrategy::Http3Burst => Err(engine_h3::unsupported_error()),
+            SyncStrategy::Http3Burst => {
+                if self.staged_h3.is_none() {
+                    self.prepare().await?;
+                }
+                let batch_id = self.batch_id;
+                let Some(staged) = self.staged_h3.take() else {
+                    return Ok(BatchResult {
+                        batch_id,
+                        strategy: self.strategy,
+                        exchanges: Vec::new(),
+                        send_spread: Duration::ZERO,
+                        ttfb_spread: None,
+                    });
+                };
+
+                let outputs = staged
+                    .conn
+                    .release_burst(staged.streams, staged.conn_timings)
+                    .await;
+
+                let mut exchanges = Vec::with_capacity(outputs.len());
+                for (idx, (out_res, plan)) in outputs.into_iter().zip(staged.plans).enumerate() {
+                    let rec = match out_res {
+                        Ok(out) => {
+                            let mut meta = staged.meta.clone();
+                            meta.reused = idx > 0;
+                            meta.stream_id = Some(out.stream_id);
+                            ExchangeRecord {
+                                exchange_id: ExchangeId::new(),
+                                job_id: None,
+                                batch_id: Some(batch_id),
+                                session_slot: plan.options.session_slot.clone(),
+                                sequence: idx as u64,
+                                attribution: plan.attribution,
+                                applied_payloads: Vec::new(),
+                                target: plan.target,
+                                request: out.sent_request,
+                                response: Some(out.response),
+                                error: None,
+                                connection: meta,
+                                metrics: out.metrics,
+                                trigger_hits: Vec::new(),
+                            }
+                        }
+                        Err(err) => failed_exchange(batch_id, idx as u64, &plan, err),
+                    };
+                    exchanges.push(rec);
+                }
+
+                let (send_spread, ttfb_spread) = Self::compute_spreads(&exchanges);
+                Ok(BatchResult {
+                    batch_id,
+                    strategy: self.strategy,
+                    exchanges,
+                    send_spread,
+                    ttfb_spread,
+                })
+            }
             SyncStrategy::Concurrent { max_in_flight } => {
                 let sem = Arc::new(Semaphore::new(max_in_flight.max(1)));
                 let batch_id = self.batch_id;

@@ -6,6 +6,20 @@ license.workspace = true
 
 [dependencies]
 engine-core.workspace = true
+engine-h2.workspace = true
+engine-transport.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
+chrono.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rustls-pki-types.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
+rcgen.workspace = true
