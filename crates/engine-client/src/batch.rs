@@ -142,7 +142,7 @@ impl RequestBatch for DefaultRequestBatch {
             } => {
                 let warm_ping = *warm_ping;
                 let split_bytes = *final_frame_split_bytes;
-                let items: Vec<QueuedItem> = self.queued.drain(..).collect();
+                let items: Vec<QueuedItem> = std::mem::take(&mut self.queued);
                 if items.is_empty() {
                     return Ok(BatchPrepareReport {
                         batch_id: self.batch_id,
@@ -379,26 +379,32 @@ impl RequestBatch for DefaultRequestBatch {
                     .await?;
 
                 let mut exchanges = Vec::with_capacity(outputs.len());
-                for (idx, (out, plan)) in outputs.into_iter().zip(staged.plans).enumerate() {
-                    let mut meta = staged.meta.clone();
-                    meta.reused = idx > 0;
-                    meta.stream_id = Some(out.stream_id as u64);
-                    exchanges.push(ExchangeRecord {
-                        exchange_id: ExchangeId::new(),
-                        job_id: None,
-                        batch_id: Some(batch_id),
-                        session_slot: plan.options.session_slot.clone(),
-                        sequence: idx as u64,
-                        attribution: plan.attribution,
-                        applied_payloads: Vec::new(),
-                        target: plan.target,
-                        request: out.sent_request,
-                        response: Some(out.response),
-                        error: None,
-                        connection: meta,
-                        metrics: out.metrics,
-                        trigger_hits: Vec::new(),
-                    });
+                for (idx, (out_res, plan)) in outputs.into_iter().zip(staged.plans).enumerate() {
+                    let rec = match out_res {
+                        Ok(out) => {
+                            let mut meta = staged.meta.clone();
+                            meta.reused = idx > 0;
+                            meta.stream_id = Some(out.stream_id as u64);
+                            ExchangeRecord {
+                                exchange_id: ExchangeId::new(),
+                                job_id: None,
+                                batch_id: Some(batch_id),
+                                session_slot: plan.options.session_slot.clone(),
+                                sequence: idx as u64,
+                                attribution: plan.attribution,
+                                applied_payloads: Vec::new(),
+                                target: plan.target,
+                                request: out.sent_request,
+                                response: Some(out.response),
+                                error: None,
+                                connection: meta,
+                                metrics: out.metrics,
+                                trigger_hits: Vec::new(),
+                            }
+                        }
+                        Err(err) => failed_exchange(batch_id, idx as u64, &plan, err),
+                    };
+                    exchanges.push(rec);
                 }
 
                 let (send_spread, ttfb_spread) = Self::compute_spreads(&exchanges);

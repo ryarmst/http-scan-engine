@@ -279,30 +279,40 @@ impl H1Connection {
         conn_timings: ConnTimings,
     ) -> Result<H1ExchangeOutput, EngineError> {
         let mut raw_wire_capture = opts.capture_raw_wire.then(BytesMut::new);
-        // 1. Read until header terminator.
+        // 1. Read response headers, skipping interim 1xx responses (e.g. 100 Continue, 103 Early Hints)
+        //    while returning immediately on 101 Switching Protocols.
+        let mut response_header_bytes = 0u64;
         let parsed = loop {
-            if let Some(parsed) = try_parse_head(&self.read_buf, is_head_request)? {
-                break parsed;
-            }
-            let n = self.fill_read_buf(opts.timeouts.read).await?;
-            if n == 0 {
-                if self.read_buf.is_empty() {
-                    return Err(EngineError::ConnectionClosed(
-                        "server closed connection before sending response".into(),
+            let candidate = loop {
+                if let Some(parsed) = try_parse_head(&self.read_buf, is_head_request)? {
+                    break parsed;
+                }
+                let n = self.fill_read_buf(opts.timeouts.read).await?;
+                if n == 0 {
+                    if self.read_buf.is_empty() {
+                        return Err(EngineError::ConnectionClosed(
+                            "server closed connection before sending response".into(),
+                        ));
+                    }
+                    return Err(EngineError::Parse(
+                        "EOF received before HTTP/1.x response headers completed".into(),
                     ));
                 }
-                return Err(EngineError::Parse(
-                    "EOF received before HTTP/1.x response headers completed".into(),
-                ));
+            };
+
+            let header_bytes = self.read_buf.split_to(candidate.header_end_offset);
+            response_header_bytes += header_bytes.len() as u64;
+            if let Some(cap) = &mut raw_wire_capture {
+                cap.extend_from_slice(&header_bytes);
+            }
+
+            let is_interim_non_upgrade = matches!(candidate.status_code, Some(100) | Some(102..=199));
+            if !is_interim_non_upgrade {
+                break candidate;
             }
         };
 
         let headers_done_mono_ns = mono_now_ns();
-        let header_bytes = self.read_buf.split_to(parsed.header_end_offset);
-        let response_header_bytes = header_bytes.len() as u64;
-        if let Some(cap) = &mut raw_wire_capture {
-            cap.extend_from_slice(&header_bytes);
-        }
 
         let content_type_raw = parsed
             .headers

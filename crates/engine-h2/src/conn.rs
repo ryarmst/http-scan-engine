@@ -470,7 +470,7 @@ impl H2Connection {
         staged: Vec<StagedH2Stream>,
         use_tcp_cork: bool,
         conn_timings: H2ConnTimings,
-    ) -> Result<Vec<H2ExchangeOutput>, EngineError> {
+    ) -> Result<Vec<Result<H2ExchangeOutput, EngineError>>, EngineError> {
         if staged.is_empty() {
             return Ok(Vec::new());
         }
@@ -587,7 +587,7 @@ impl H2Connection {
         let mut results = Vec::with_capacity(order.len());
         for sid in order {
             if let Some(st) = pending.remove(&sid) {
-                results.push(st.into_output()?);
+                results.push(st.into_output());
             }
         }
         Ok(results)
@@ -804,10 +804,10 @@ impl H2Connection {
                             settings_id::HEADER_TABLE_SIZE => {
                                 self.encoder.set_max_table_size(val as usize);
                             }
-                            settings_id::MAX_FRAME_SIZE => {
-                                if (16384..=16_777_215).contains(&val) {
-                                    self.peer_max_frame_size = val as usize;
-                                }
+                            settings_id::MAX_FRAME_SIZE
+                                if (16384..=16_777_215).contains(&val) =>
+                            {
+                                self.peer_max_frame_size = val as usize;
                             }
                             _ => {}
                         }

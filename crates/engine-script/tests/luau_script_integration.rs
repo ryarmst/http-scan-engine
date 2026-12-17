@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use engine_client::{HttpEngine, HttpEngineBuilder, MemorySink};
-use engine_core::{JobState, RatePolicy, SafetyPolicy, ScriptLanguage, ScriptLimits, ScriptSpec};
+use engine_client::{HttpEngine, HttpEngineBuilder, MemorySink, ProgramJobConfig};
+use engine_core::{JobState, SafetyPolicy, ScriptLanguage, ScriptLimits, ScriptSpec};
 use engine_script::{LuauRuntime, ScriptRuntime};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -95,10 +95,7 @@ end
     let sink = Arc::new(MemorySink::new());
     let handle = engine
         .start_program(
-            "luau-race",
-            RatePolicy::default(),
-            SafetyPolicy::disabled(),
-            Vec::new(),
+            ProgramJobConfig::new("luau-race").with_safety(SafetyPolicy::disabled()),
             program,
             sink.clone(),
         )
@@ -136,10 +133,7 @@ end
         .unwrap();
     let h1 = engine
         .start_program(
-            "sandbox-check",
-            RatePolicy::default(),
-            SafetyPolicy::disabled(),
-            Vec::new(),
+            ProgramJobConfig::new("sandbox-check").with_safety(SafetyPolicy::disabled()),
             sandbox_check,
             sink.clone(),
         )
@@ -161,10 +155,7 @@ end
         .unwrap();
     let h2 = engine
         .start_program(
-            "inf-loop",
-            RatePolicy::default(),
-            SafetyPolicy::disabled(),
-            Vec::new(),
+            ProgramJobConfig::new("inf-loop").with_safety(SafetyPolicy::disabled()),
             inf_loop,
             sink,
         )
@@ -198,10 +189,7 @@ end
     let sink = Arc::new(MemorySink::new());
     let handle = engine
         .start_program(
-            "scope-test",
-            RatePolicy::default(),
-            safety,
-            Vec::new(),
+            ProgramJobConfig::new("scope-test").with_safety(safety),
             program,
             sink,
         )

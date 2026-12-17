@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use engine_client::{
     exchange_to_wasms_har, header_placement, ExchangeQueryFilter, FanoutSink, HttpEngine,
-    HttpEngineBuilder, MemorySink, ScanContext, ScanProgram, SqliteSink, WasmsRedactionRules,
+    HttpEngineBuilder, MemorySink, ProgramJobConfig, ScanContext, ScanProgram, SqliteSink,
+    WasmsRedactionRules,
 };
 use engine_core::{
     Attribution, BaselinePolicy, CombinatorMode, CookieJarMode, Criterion, CriterionKind,
@@ -37,10 +38,7 @@ where
             let h = handler.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 8192];
-                loop {
-                    let Ok(n) = sock.read(&mut buf).await else {
-                        break;
-                    };
+                while let Ok(n) = sock.read(&mut buf).await {
                     if n == 0 {
                         break;
                     }
@@ -384,18 +382,15 @@ async fn safe_scan_latency_drift_pauses_and_resumes_cleanly() {
             let sc = slow_c.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 2048];
-                loop {
-                    let Ok(n) = sock.read(&mut buf).await else {
-                        break;
-                    };
+                while let Ok(n) = sock.read(&mut buf).await {
                     if n == 0 {
                         break;
                     }
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
-                    if path == "/intentional-delay" {
-                        tokio::time::sleep(Duration::from_millis(80)).await;
-                    } else if path == "/trigger-slow" && sc.load(Ordering::SeqCst) {
+                    if path == "/intentional-delay"
+                        || (path == "/trigger-slow" && sc.load(Ordering::SeqCst))
+                    {
                         tokio::time::sleep(Duration::from_millis(80)).await;
                     }
                     let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
@@ -652,10 +647,7 @@ async fn native_scan_program_turbo_intruder_gate_works() {
 
     let handle = engine
         .start_program(
-            "mini-race",
-            RatePolicy::default(),
-            SafetyPolicy::disabled(),
-            Vec::new(),
+            ProgramJobConfig::new("mini-race").with_safety(SafetyPolicy::disabled()),
             prog,
             sink.clone(),
         )

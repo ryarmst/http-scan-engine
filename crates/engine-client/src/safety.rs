@@ -196,7 +196,7 @@ impl HealthMonitor {
             }
             if self.policy.respect_retry_after {
                 if let Some(retry_hdr) = resp.header(b"retry-after") {
-                    if let Some(secs) = retry_hdr.value_str_lossy().trim().parse::<u64>().ok() {
+                    if let Ok(secs) = retry_hdr.value_str_lossy().trim().parse::<u64>() {
                         self.circuit_state = CircuitState::Throttled;
                         return HealthDecision::Cooldown {
                             duration: Duration::from_secs(secs.min(120)),

@@ -17,7 +17,7 @@ pub mod sinks;
 pub use batch::{DefaultRequestBatch, RequestBatch};
 pub use engine::{DefaultHttpEngine, HttpEngine, HttpEngineBuilder};
 pub use hooks::{EngineHook, RequestContext, WireDirection};
-pub use job_runner::{JobHandle, ScanContext, ScanProgram};
+pub use job_runner::{JobHandle, ProgramJobConfig, ScanContext, ScanProgram};
 pub use pinned::{H1PinnedConnection, H2PinnedConnection, PinnedConnection};
 pub use rate::{JobRateLimiter, PayloadStore, RateBudgetManager};
 pub use safety::{HealthDecision, HealthMonitor};

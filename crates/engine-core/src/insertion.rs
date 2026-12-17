@@ -163,9 +163,7 @@ pub fn apply_encodings(input: &[u8], steps: &[EncodingStep]) -> Vec<u8> {
                 let s = String::from_utf8_lossy(&cur);
                 let serialized = serde_json::to_string(&*s).unwrap_or_else(|_| "\"\"".into());
                 // Strip surrounding quotes
-                serialized[1..serialized.len().saturating_sub(1)]
-                    .as_bytes()
-                    .to_vec()
+                serialized.as_bytes()[1..serialized.len().saturating_sub(1)].to_vec()
             }
             EncodingStep::XmlEscape => {
                 let s = String::from_utf8_lossy(&cur);
@@ -574,21 +572,25 @@ fn set_json_pointer(
     let leaf = &tokens[tokens.len() - 1];
     match cur {
         JsonValue::Object(map) => {
-            if matches!(op, InsertionOp::Delete) || new_val.is_none() {
+            if matches!(op, InsertionOp::Delete) {
                 map.remove(leaf);
-            } else if matches!(op, InsertionOp::InjectName) {
-                let val = map.remove(leaf).unwrap_or(JsonValue::Null);
-                let new_key = String::from_utf8_lossy(&new_val.unwrap()).into_owned();
-                map.insert(new_key, val);
-            } else {
-                let bytes = new_val.unwrap();
-                let val = if force_string {
-                    JsonValue::String(String::from_utf8_lossy(&bytes).into_owned())
+            } else if let Some(bytes) = new_val {
+                if matches!(op, InsertionOp::InjectName) {
+                    let val = map.remove(leaf).unwrap_or(JsonValue::Null);
+                    let new_key = String::from_utf8_lossy(&bytes).into_owned();
+                    map.insert(new_key, val);
                 } else {
-                    serde_json::from_slice(&bytes)
-                        .unwrap_or_else(|_| JsonValue::String(String::from_utf8_lossy(&bytes).into_owned()))
-                };
-                map.insert(leaf.clone(), val);
+                    let val = if force_string {
+                        JsonValue::String(String::from_utf8_lossy(&bytes).into_owned())
+                    } else {
+                        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                            JsonValue::String(String::from_utf8_lossy(&bytes).into_owned())
+                        })
+                    };
+                    map.insert(leaf.clone(), val);
+                }
+            } else {
+                map.remove(leaf);
             }
             Ok(())
         }
@@ -601,17 +603,19 @@ fn set_json_pointer(
                     "JSON array index out of bounds: {idx}"
                 )));
             }
-            if matches!(op, InsertionOp::Delete) || new_val.is_none() {
+            if matches!(op, InsertionOp::Delete) {
                 arr.remove(idx);
-            } else {
-                let bytes = new_val.unwrap();
+            } else if let Some(bytes) = new_val {
                 let val = if force_string {
                     JsonValue::String(String::from_utf8_lossy(&bytes).into_owned())
                 } else {
-                    serde_json::from_slice(&bytes)
-                        .unwrap_or_else(|_| JsonValue::String(String::from_utf8_lossy(&bytes).into_owned()))
+                    serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                        JsonValue::String(String::from_utf8_lossy(&bytes).into_owned())
+                    })
                 };
                 arr[idx] = val;
+            } else {
+                arr.remove(idx);
             }
             Ok(())
         }

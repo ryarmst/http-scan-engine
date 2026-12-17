@@ -319,7 +319,9 @@ enum CmpOp {
     Ge,
 }
 
-fn split_path_comparison(cond: &str) -> Result<(&str, Option<(CmpOp, &str)>), EngineError> {
+type PathComparison<'a> = (&'a str, Option<(CmpOp, &'a str)>);
+
+fn split_path_comparison(cond: &str) -> Result<PathComparison<'_>, EngineError> {
     // Find comparison operator outside single/double quotes and brackets.
     let bytes = cond.as_bytes();
     let mut in_single = false;

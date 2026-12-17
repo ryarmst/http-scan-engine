@@ -260,6 +260,7 @@ fn json_val_to_string(val: &JsonValue) -> String {
 
 /// Execute a single run of `steps` (followed by guaranteed `teardown`), sharing `run_vars`
 /// and optional per-run cookies / pinned connections.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_flow_steps(
     ctx: &ScanContext,
     steps: &[FlowStep],

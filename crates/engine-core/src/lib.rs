@@ -238,8 +238,10 @@ mod tests {
             raw_wire: None,
             anomalies: Vec::new(),
         };
-        let mut metrics = ExchangeMetrics::default();
-        metrics.status_code = Some(200);
+        let metrics = ExchangeMetrics {
+            status_code: Some(200),
+            ..Default::default()
+        };
         let vars = std::collections::BTreeMap::new();
         let ctx = EvalContext {
             response: Some(&gql_resp),

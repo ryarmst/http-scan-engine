@@ -344,7 +344,8 @@ impl PinnedConnection for H2PinnedConnection {
             .await?;
 
         let mut records = Vec::with_capacity(outputs.len());
-        for (i, out) in outputs.into_iter().enumerate() {
+        for (i, out_res) in outputs.into_iter().enumerate() {
+            let out = out_res?;
             let mut meta = self.meta.clone();
             meta.reused = base_seq > 0 || i > 0;
             meta.stream_id = Some(out.stream_id as u64);

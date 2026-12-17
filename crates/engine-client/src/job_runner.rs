@@ -756,7 +756,7 @@ pub async fn spawn_scan_job(
         spec.safety.max_safety_class,
     )?;
 
-    let job_id = spec.job_id.unwrap_or_else(JobId::new);
+    let job_id = spec.job_id.unwrap_or_default();
     let (events_tx, _) = broadcast::channel(512);
 
     let inner = Arc::new(JobControlInner {
@@ -914,38 +914,78 @@ pub async fn spawn_scan_job(
     Ok(JobHandle { inner, join })
 }
 
+/// Configuration bundle for launching a native Rust `ScanProgram` (or compiled Luau script)
+/// inside a managed `ScanContext`, preserving explicit `job_id` attribution across sinks & WS.
+#[derive(Clone, Debug)]
+pub struct ProgramJobConfig {
+    pub job_id: Option<JobId>,
+    pub name: String,
+    pub rate: RatePolicy,
+    pub safety: SafetyPolicy,
+    pub session_slots: Vec<engine_core::SessionSlotSpec>,
+}
+
+impl ProgramJobConfig {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            job_id: None,
+            name: name.into(),
+            rate: RatePolicy::default(),
+            safety: SafetyPolicy::safe_default(),
+            session_slots: Vec::new(),
+        }
+    }
+
+    pub fn with_job_id(mut self, job_id: JobId) -> Self {
+        self.job_id = Some(job_id);
+        self
+    }
+
+    pub fn with_rate(mut self, rate: RatePolicy) -> Self {
+        self.rate = rate;
+        self
+    }
+
+    pub fn with_safety(mut self, safety: SafetyPolicy) -> Self {
+        self.safety = safety;
+        self
+    }
+
+    pub fn with_session_slots(mut self, slots: Vec<engine_core::SessionSlotSpec>) -> Self {
+        self.session_slots = slots;
+        self
+    }
+}
+
 /// Spawn a native Rust `ScanProgram` inside a managed `ScanContext`.
 pub async fn spawn_scan_program(
     engine: DefaultHttpEngine,
     rate_budgets: RateBudgetManager,
-    name: impl Into<String>,
-    rate: RatePolicy,
-    safety: SafetyPolicy,
-    session_slots: Vec<engine_core::SessionSlotSpec>,
+    config: ProgramJobConfig,
     program: Arc<dyn ScanProgram>,
     sink: Arc<dyn ExchangeSink>,
 ) -> Result<JobHandle, EngineError> {
     let guardrail = ScopeGuardrail::new(
-        &safety.scope_allowlist,
-        &safety.scope_excludes,
-        safety.max_safety_class,
+        &config.safety.scope_allowlist,
+        &config.safety.scope_excludes,
+        config.safety.max_safety_class,
     )?;
-    let job_id = JobId::new();
+    let job_id = config.job_id.unwrap_or_default();
     let (events_tx, _) = broadcast::channel(512);
     let inner = Arc::new(JobControlInner {
         job_id,
-        name: name.into(),
+        name: config.name,
         engine,
         sink,
         events_tx,
-        rate_limiter: JobRateLimiter::new(rate),
+        rate_limiter: JobRateLimiter::new(config.rate),
         rate_budgets,
-        slots: SessionSlotManager::new(session_slots),
-        health: Mutex::new(HealthMonitor::new(safety.clone())),
+        slots: SessionSlotManager::new(config.session_slots),
+        health: Mutex::new(HealthMonitor::new(config.safety.clone())),
         guardrail,
         triggers: Vec::new(),
         default_derived: Vec::new(),
-        safety_policy: safety,
+        safety_policy: config.safety,
         state: Mutex::new((JobState::Running, None)),
         pause_notify: Notify::new(),
         cancelled: AtomicBool::new(false),
@@ -1065,7 +1105,7 @@ fn expand_targets(
              -> Result<(), EngineError> {
                 if let Some(bp) = baseline {
                     if let Some(every_n) = bp.every_n_requests {
-                        if every_n > 0 && *mutated_count > 0 && (*mutated_count % every_n == 0) {
+                        if every_n > 0 && *mutated_count > 0 && (*mutated_count).is_multiple_of(every_n) {
                             let mut base_plan = t.base.clone();
                             base_plan.attribution.is_baseline = true;
                             out.push((base_plan, Vec::new()));
@@ -1130,9 +1170,8 @@ fn expand_targets(
                 let count = t.insertion_points.len().min(sets.len());
                 for row in 0..min_len {
                     let mut assigns = Vec::with_capacity(count);
-                    for ip_idx in 0..count {
-                        let (set_ref, list) = sets[ip_idx];
-                        assigns.push((ip_idx, set_ref, row, &list[row]));
+                    for (ip_idx, (set_ref, list)) in sets.iter().enumerate().take(count) {
+                        assigns.push((ip_idx, *set_ref, row, &list[row]));
                     }
                     push_mutated(&mut out, &mut mutated_count, assigns)?;
                 }

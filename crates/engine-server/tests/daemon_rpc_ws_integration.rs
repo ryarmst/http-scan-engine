@@ -347,3 +347,146 @@ async fn daemon_interactive_managed_session_enforces_scope_and_persists() {
     .await;
     assert_eq!(q_res["result"]["rows"].as_array().unwrap().len(), 1);
 }
+
+/// Verifies our JobId propagation fix for scripted jobs (subscribing to the exact `jobId`
+/// rather than `"*"` receives live frames) AND tests bidirectional WS `command` pause/resume.
+#[tokio::test]
+async fn daemon_ws_exact_job_filter_and_live_pause_resume_commands() {
+    let target_addr = spawn_target_server().await;
+    let token = "ws-cmd-token";
+
+    let (app, _state) = build_app(ServerConfig {
+        auth_token: token.into(),
+        allowed_origins: vec![],
+        sqlite_path: None,
+    })
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let daemon_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = HttpEngineBuilder::new().build().unwrap();
+    let target_base = format!("http://127.0.0.1:{}", target_addr.port());
+
+    let job_spec = ScanJobSpec {
+        schema_version: SCAN_IR_VERSION.into(),
+        job_id: None,
+        name: "ws-pause-resume".into(),
+        metadata: BTreeMap::new(),
+        session_slots: Vec::new(),
+        payload_sets: BTreeMap::new(),
+        workload: WorkloadSpec::Script(ScriptSpec {
+            language: ScriptLanguage::Luau,
+            source: r#"
+function run(ctx, args)
+    for i = 1, 6 do
+        ctx:send(http.get(args.base .. "/tick/" .. tostring(i)))
+        ctx:sleep_ms(25)
+    end
+end
+"#
+            .into(),
+            args: json!({ "base": target_base }),
+            limits: ScriptLimits::default(),
+        }),
+        execution: Default::default(),
+        rate: RatePolicy::default(),
+        safety: SafetyPolicy::disabled(),
+        triggers: Vec::new(),
+        retention: Default::default(),
+    };
+
+    let create_res = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "jobs.create",
+        json!({ "spec": job_spec }),
+    )
+    .await;
+    let job_id = create_res["result"]["jobId"].as_str().unwrap().to_string();
+
+    // Subscribe to ONLY this exact `job_id` (not "*")!
+    let ws_url = format!("ws://127.0.0.1:{}/ws?token={token}", daemon_addr.port());
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    ws_stream
+        .send(WsMsg::Text(
+            json!({
+                "type": "subscribe",
+                "jobIds": [job_id],
+                "channels": ["lifecycle", "exchanges"],
+                "exchangeMode": "metrics_only"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = ws_stream.next().await; // subscribed ack
+
+    // Send live WS `pause` command!
+    ws_stream
+        .send(WsMsg::Text(
+            json!({
+                "type": "command",
+                "requestId": "cmd-pause",
+                "action": "pause",
+                "jobId": job_id,
+                "payload": { "reason": "operator_check" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    // Send live WS `resume` command right after seeing pause ack!
+    let mut saw_pause_ack = false;
+    let mut saw_resume_ack = false;
+    let mut saw_completed = false;
+    let mut seen_exchanges = 0usize;
+
+    let deadline = tokio::time::sleep(Duration::from_secs(5));
+    tokio::pin!(deadline);
+    while !saw_completed || !saw_pause_ack || !saw_resume_ack {
+        tokio::select! {
+            _ = &mut deadline => panic!(
+                "timed out (pause_ack={saw_pause_ack}, resume_ack={saw_resume_ack}, completed={saw_completed}, ex={seen_exchanges})"
+            ),
+            msg = ws_stream.next() => {
+                let txt = msg.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "command_ack" && v["requestId"] == "cmd-pause" {
+                    assert_eq!(v["ok"], true);
+                    saw_pause_ack = true;
+                    ws_stream
+                        .send(WsMsg::Text(
+                            json!({
+                                "type": "command",
+                                "requestId": "cmd-resume",
+                                "action": "resume",
+                                "jobId": job_id
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                } else if v["type"] == "command_ack" && v["requestId"] == "cmd-resume" {
+                    assert_eq!(v["ok"], true);
+                    saw_resume_ack = true;
+                } else if v["type"] == "exchange_summary" {
+                    assert_eq!(v["jobId"], job_id);
+                    seen_exchanges += 1;
+                } else if v["type"] == "job_lifecycle" && v["state"] == "completed" {
+                    saw_completed = true;
+                }
+            }
+        }
+    }
+
+    assert!(saw_pause_ack && saw_resume_ack && saw_completed);
+    assert!(seen_exchanges >= 1);
+}

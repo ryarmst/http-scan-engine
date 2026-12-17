@@ -139,7 +139,7 @@ fn expand_template(
     let mut out = Vec::with_capacity(template.len());
     let mut rest = template;
     while let Some(start) = rest.find("{$") {
-        out.extend_from_slice(rest[..start].as_bytes());
+        out.extend_from_slice(&rest.as_bytes()[..start]);
         let after = &rest[start + 1..];
         let end = after.find('}').ok_or_else(|| {
             EngineError::DerivedField(format!("unclosed template expression in '{template}'"))

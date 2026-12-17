@@ -245,7 +245,9 @@ pub fn extract_data_payload(frame: &WireFrame) -> Result<&[u8], EngineError> {
 
 pub fn decode_settings_entries(payload: &[u8]) -> Vec<(u16, u32)> {
     payload
-        .chunks_exact(6)
+        .as_chunks::<6>()
+        .0
+        .iter()
         .map(|c| {
             let id = u16::from_be_bytes([c[0], c[1]]);
             let val = u32::from_be_bytes([c[2], c[3], c[4], c[5]]);

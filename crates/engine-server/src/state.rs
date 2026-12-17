@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use engine_client::{
     DefaultHttpEngine, ExchangeSink, FanoutSink, HttpEngine, HttpEngineBuilder, JobHandle,
-    SqliteSink,
+    ProgramJobConfig, SqliteSink,
 };
 use engine_core::{
     EngineError, EngineEvent, ExchangeRecord, JobId, JobSnapshot, JobState, PauseReason,
@@ -183,7 +183,7 @@ impl ServerState {
     }
 
     pub async fn create_job(&self, mut spec: ScanJobSpec) -> Result<(String, JobSnapshot), EngineError> {
-        let job_id = spec.job_id.unwrap_or_else(JobId::new);
+        let job_id = spec.job_id.unwrap_or_default();
         spec.job_id = Some(job_id);
         let job_id_str = job_id.prefixed();
 
@@ -203,22 +203,18 @@ impl ServerState {
         let handle = match spec.workload {
             WorkloadSpec::Script(script_spec) => {
                 let program = self.luau.compile(script_spec)?;
-                self.engine
-                    .start_program(
-                        spec.name,
-                        spec.rate,
-                        spec.safety,
-                        spec.session_slots,
-                        program,
-                        fanout,
-                    )
-                    .await?
+                let cfg = ProgramJobConfig::new(spec.name)
+                    .with_job_id(job_id)
+                    .with_rate(spec.rate)
+                    .with_safety(spec.safety)
+                    .with_session_slots(spec.session_slots);
+                self.engine.start_program(cfg, program, fanout).await?
             }
             _ => self.engine.start_job(spec, fanout).await?,
         };
 
-        // Note: `start_program` creates its own JobId, so use `handle.id()` as canonical key.
         let canonical_id = handle.id().prefixed();
+        debug_assert_eq!(canonical_id, job_id_str);
         let snap = handle.status().await;
         self.jobs
             .lock()

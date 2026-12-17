@@ -5,9 +5,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use engine_core::{
     apply_derived_fields, ConnectOptions, ConnectionId, ConnectionMetadata, EngineError,
-    ExchangeId, ExchangeRecord, Http2Profile, MaterializeContext, Protocol, ProtocolPreference,
-    RateBudget, RatePolicy, RedirectPolicy, RequestPlan, SafetyPolicy, ScanJobSpec,
-    ScopeGuardrail, SessionSlotSpec, SyncStrategy, Target, WireRequest,
+    ExchangeId, ExchangeRecord, MaterializeContext, Protocol, ProtocolPreference, RateBudget,
+    RedirectPolicy, RequestPlan, ScanJobSpec, ScopeGuardrail, SyncStrategy, Target, WireRequest,
 };
 use engine_h1::{ConnTimings, H1Connection};
 use engine_h2::{H2ConnTimings, H2Connection};
@@ -15,7 +14,9 @@ use engine_transport::{RustlsConnector, TlsConnector, TransportConnector};
 
 use crate::batch::{DefaultRequestBatch, RequestBatch};
 use crate::hooks::{EngineHook, RequestContext, WireDirection};
-use crate::job_runner::{spawn_scan_job, spawn_scan_program, JobHandle, ScanProgram};
+use crate::job_runner::{
+    spawn_scan_job, spawn_scan_program, JobHandle, ProgramJobConfig, ScanProgram,
+};
 use crate::pinned::{H1PinnedConnection, H2PinnedConnection, PinnedConnection};
 use crate::pool::{ConnectionPool, PoolKey, PooledStream};
 use crate::rate::{PayloadStore, RateBudgetManager};
@@ -47,10 +48,7 @@ pub trait HttpEngine: Send + Sync {
 
     async fn start_program(
         &self,
-        name: impl Into<String> + Send,
-        rate: RatePolicy,
-        safety: SafetyPolicy,
-        session_slots: Vec<SessionSlotSpec>,
+        config: ProgramJobConfig,
         program: Arc<dyn ScanProgram>,
         sink: Arc<dyn ExchangeSink>,
     ) -> Result<JobHandle, EngineError>;
@@ -492,7 +490,7 @@ impl HttpEngine for DefaultHttpEngine {
 
         match connected.protocol {
             Protocol::Http2 => {
-                let h2_profile = opts.http2_profile.unwrap_or_else(Http2Profile::default);
+                let h2_profile = opts.http2_profile.unwrap_or_default();
                 let h2 = H2Connection::handshake(connected.stream, h2_profile).await?;
                 let conn_timings = H2ConnTimings {
                     queue_wait: Duration::ZERO,
@@ -553,20 +551,14 @@ impl HttpEngine for DefaultHttpEngine {
 
     async fn start_program(
         &self,
-        name: impl Into<String> + Send,
-        rate: RatePolicy,
-        safety: SafetyPolicy,
-        session_slots: Vec<SessionSlotSpec>,
+        config: ProgramJobConfig,
         program: Arc<dyn ScanProgram>,
         sink: Arc<dyn ExchangeSink>,
     ) -> Result<JobHandle, EngineError> {
         spawn_scan_program(
             self.clone(),
             self.inner.rate_budgets.clone(),
-            name,
-            rate,
-            safety,
-            session_slots,
+            config,
             program,
             sink,
         )
