@@ -1,0 +1,349 @@
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use engine_client::{HttpEngine, HttpEngineBuilder};
+use engine_core::{
+    RatePolicy, RequestPlan, SafetyPolicy, ScanJobSpec, ScriptLanguage, ScriptLimits, ScriptSpec,
+    Target, WireRequest, WorkloadSpec, SCAN_IR_VERSION,
+};
+use engine_server::{build_app, ServerConfig};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+async fn spawn_target_server() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let path = raw
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                let body = format!(r#"{{"echo":"{path}"}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+    addr
+}
+
+async fn rpc_call(
+    client: &engine_client::DefaultHttpEngine,
+    port: u16,
+    token: &str,
+    method: &str,
+    params: Value,
+) -> Value {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params
+    });
+    let req = WireRequest::post("/rpc")
+        .with_header("Authorization", format!("Bearer {token}"))
+        .with_header("Content-Type", "application/json")
+        .with_body(serde_json::to_vec(&payload).unwrap());
+    let rec = client
+        .send(RequestPlan::new(Target::http("127.0.0.1", port), req))
+        .await
+        .unwrap();
+    assert_eq!(rec.metrics.status_code, Some(200));
+    serde_json::from_slice(&rec.response.unwrap().body).unwrap()
+}
+
+#[tokio::test]
+async fn daemon_auth_health_rpc_ws_luau_job_and_har_export() {
+    let target_addr = spawn_target_server().await;
+    let token = "test-daemon-token-123";
+
+    let (app, _state) = build_app(ServerConfig {
+        auth_token: token.into(),
+        allowed_origins: vec![],
+        sqlite_path: None,
+    })
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let daemon_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = HttpEngineBuilder::new().build().unwrap();
+
+    // 1. /health reports capabilities cleanly.
+    let health = client
+        .get(&format!("http://127.0.0.1:{}/health", daemon_addr.port()))
+        .await
+        .unwrap();
+    assert_eq!(health.metrics.status_code, Some(200));
+    let health_json: Value = serde_json::from_slice(&health.response.unwrap().body).unwrap();
+    assert_eq!(health_json["status"], "ok");
+    assert_eq!(health_json["protocols"]["http2"], true);
+
+    // 2. Unauthorized /rpc is rejected with 401.
+    let unauth = client
+        .send(RequestPlan::new(
+            Target::http("127.0.0.1", daemon_addr.port()),
+            WireRequest::post("/rpc")
+                .with_header("Content-Type", "application/json")
+                .with_body(r#"{"jsonrpc":"2.0","id":1,"method":"engine.capabilities","params":{}}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unauth.metrics.status_code, Some(401));
+
+    // 3. Connect WebSocket subscriber before starting a Luau job!
+    let ws_url = format!(
+        "ws://127.0.0.1:{}/ws?token={token}",
+        daemon_addr.port()
+    );
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    ws_stream
+        .send(WsMsg::Text(
+            json!({
+                "type": "subscribe",
+                "jobIds": ["*"],
+                "channels": ["lifecycle", "exchanges", "safety"],
+                "exchangeMode": "metrics_only"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    // Expect subscribed ack.
+    let ack = ws_stream.next().await.unwrap().unwrap();
+    let ack_json: Value = serde_json::from_str(ack.to_text().unwrap()).unwrap();
+    assert_eq!(ack_json["type"], "subscribed");
+
+    // 4. Upload a content-addressed payload set via `payloads.put`.
+    let put_res = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "payloads.put",
+        json!({ "items": ["a", "b", "c"] }),
+    )
+    .await;
+    assert_eq!(put_res["result"]["count"], 3);
+    let sha = put_res["result"]["sha256"].as_str().unwrap();
+    let has_res = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "payloads.has",
+        json!({ "sha256": sha }),
+    )
+    .await;
+    assert_eq!(has_res["result"]["exists"], true);
+
+    // 5. Submit a Luau scripted job via `jobs.create` over JSON-RPC!
+    let target_base = format!("http://127.0.0.1:{}", target_addr.port());
+    let job_spec = ScanJobSpec {
+        schema_version: SCAN_IR_VERSION.into(),
+        job_id: None,
+        name: "ws-luau-job".into(),
+        metadata: BTreeMap::new(),
+        session_slots: Vec::new(),
+        payload_sets: BTreeMap::new(),
+        workload: WorkloadSpec::Script(ScriptSpec {
+            language: ScriptLanguage::Luau,
+            source: r#"
+function run(ctx, args)
+    for i = 1, 3 do
+        local r = ctx:send(http.get(args.base .. "/item/" .. tostring(i)):with_header("Authorization", "Bearer topsecret"))
+        assert(r.status_code == 200)
+    end
+end
+"#
+            .into(),
+            args: json!({ "base": target_base }),
+            limits: ScriptLimits::default(),
+        }),
+        execution: Default::default(),
+        rate: RatePolicy::default(),
+        safety: SafetyPolicy::disabled(),
+        triggers: Vec::new(),
+        retention: Default::default(),
+    };
+
+    let create_res = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "jobs.create",
+        json!({ "spec": job_spec }),
+    )
+    .await;
+    assert!(create_res["error"].is_null(), "unexpected error: {create_res}");
+    let job_id = create_res["result"]["jobId"].as_str().unwrap().to_string();
+
+    // 6. Read live WebSocket frames until we see all 3 `exchange_summary` frames + `completed`.
+    let mut ws_exchanges = 0usize;
+    let mut saw_completed = false;
+    let deadline = tokio::time::sleep(Duration::from_secs(5));
+    tokio::pin!(deadline);
+    while !saw_completed || ws_exchanges < 3 {
+        tokio::select! {
+            _ = &mut deadline => panic!("timed out waiting for WS frames (exchanges={ws_exchanges}, completed={saw_completed})"),
+            msg = ws_stream.next() => {
+                let txt = msg.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "exchange_summary" {
+                    ws_exchanges += 1;
+                } else if v["type"] == "job_lifecycle" && v["state"] == "completed" {
+                    saw_completed = true;
+                }
+            }
+        }
+    }
+    assert_eq!(ws_exchanges, 3);
+    assert!(saw_completed);
+
+    // 7. Query SQLite results + summary + canonical WASMS HAR 1.2 export with redaction.
+    let query_res = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "results.query",
+        json!({ "job_id": job_id }),
+    )
+    .await;
+    assert_eq!(query_res["result"]["rows"].as_array().unwrap().len(), 3);
+
+    let sum_res = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "results.summary",
+        json!({ "jobId": job_id }),
+    )
+    .await;
+    assert_eq!(sum_res["result"]["total"], 3);
+    assert_eq!(sum_res["result"]["byStatus"]["200"], 3);
+
+    let har_res = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "results.exportHar",
+        json!({
+            "jobId": job_id,
+            "redaction": { "headers": ["Authorization"], "all_cookies": true }
+        }),
+    )
+    .await;
+    let entries = har_res["result"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["redactions"][0]["name"], "Authorization");
+}
+
+#[tokio::test]
+async fn daemon_interactive_managed_session_enforces_scope_and_persists() {
+    let target_addr = spawn_target_server().await;
+    let token = "sess-token";
+
+    let (app, _state) = build_app(ServerConfig {
+        auth_token: token.into(),
+        allowed_origins: vec![],
+        sqlite_path: None,
+    })
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let daemon_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = HttpEngineBuilder::new().build().unwrap();
+
+    let mut safety = SafetyPolicy::disabled();
+    safety.scope_allowlist = vec![format!(r"^http://127\.0\.0\.1:{}/", target_addr.port())];
+
+    let open_res = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "sessions.open",
+        json!({ "name": "agent-driver", "safety": safety }),
+    )
+    .await;
+    let session_id = open_res["result"]["sessionId"].as_str().unwrap().to_string();
+    let job_id = open_res["result"]["jobId"].as_str().unwrap().to_string();
+
+    // In-scope step succeeds and persists to SQLite under `job_id`.
+    let plan = RequestPlan::new(
+        Target::http("127.0.0.1", target_addr.port()),
+        WireRequest::get("/step1"),
+    );
+    let send_res = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "sessions.send",
+        json!({ "sessionId": session_id, "plan": plan }),
+    )
+    .await;
+    assert_eq!(send_res["result"]["metrics"]["status_code"], 200);
+
+    // Out-of-scope step is blocked by session's ScopeGuardrail.
+    let bad_plan = RequestPlan::new(Target::http("evil.external.test", 80), WireRequest::get("/x"));
+    let bad_res = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "sessions.send",
+        json!({ "sessionId": session_id, "plan": bad_plan }),
+    )
+    .await;
+    assert!(bad_res["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("scope guardrail"));
+
+    let close_res = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "sessions.close",
+        json!({ "sessionId": session_id }),
+    )
+    .await;
+    assert_eq!(close_res["result"]["completed"], 1);
+
+    let q_res = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "results.query",
+        json!({ "job_id": job_id }),
+    )
+    .await;
+    assert_eq!(q_res["result"]["rows"].as_array().unwrap().len(), 1);
+}

@@ -1,0 +1,452 @@
+//! JSON-RPC 2.0 handler (`POST /rpc`) and liveness/capabilities endpoint (`GET /health`).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::Json;
+use engine_client::{exchange_to_wasms_har, ExchangeQueryFilter, HttpEngine, WasmsRedactionRules};
+use engine_core::{
+    RateBudget, RatePolicy, RequestPlan, SafetyPolicy, ScanJobSpec, SessionSlotUpdate,
+    SyncStrategy, SCAN_IR_VERSION,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::state::ServerState;
+
+#[derive(Debug, Deserialize)]
+pub struct RpcRequest {
+    pub jsonrpc: String,
+    #[serde(default)]
+    pub id: Value,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RpcResponse {
+    pub jsonrpc: &'static str,
+    pub id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RpcError {
+    pub code: i32,
+    pub message: String,
+}
+
+impl RpcResponse {
+    fn ok(id: Value, result: Value) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    fn err(id: Value, code: i32, message: impl Into<String>) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(RpcError {
+                code,
+                message: message.into(),
+            }),
+        }
+    }
+}
+
+pub fn check_bearer_auth(headers: &HeaderMap, expected_token: &str) -> bool {
+    let Some(raw) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    raw.strip_prefix("Bearer ")
+        .map(|tok| tok == expected_token)
+        .unwrap_or(false)
+}
+
+pub async fn health_handler() -> impl IntoResponse {
+    Json(json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "scanIrVersion": SCAN_IR_VERSION,
+        "protocols": {
+            "http1": true,
+            "http2": true,
+            "http3": false,
+            "websocket": false
+        },
+        "tlsBackend": "rustls",
+        "scriptLanguages": ["luau"]
+    }))
+}
+
+pub async fn rpc_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<RpcRequest>,
+) -> impl IntoResponse {
+    if !check_bearer_auth(&headers, &state.config.auth_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(RpcResponse::err(req.id, -32001, "unauthorized: invalid bearer token")),
+        );
+    }
+
+    if req.jsonrpc != "2.0" {
+        return (
+            StatusCode::OK,
+            Json(RpcResponse::err(req.id, -32600, "invalid jsonrpc version")),
+        );
+    }
+
+    let id = req.id.clone();
+    let resp = match dispatch_rpc(&state, &req.method, req.params).await {
+        Ok(val) => RpcResponse::ok(id, val),
+        Err((code, msg)) => RpcResponse::err(id, code, msg),
+    };
+    (StatusCode::OK, Json(resp))
+}
+
+async fn dispatch_rpc(
+    state: &Arc<ServerState>,
+    method: &str,
+    params: Value,
+) -> Result<Value, (i32, String)> {
+    match method {
+        "engine.capabilities" => Ok(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "scanIrVersion": SCAN_IR_VERSION,
+            "protocols": ["http/1.0", "http/1.1", "http/2"],
+            "tlsBackends": ["rustls"],
+            "http2Profiles": ["default", "chrome", "firefox", "safari"],
+            "scriptLanguages": ["luau"],
+            "criteriaSupport": ["simple", "regex", "jsonpath", "xpath"]
+        })),
+
+        "engine.send" => {
+            #[derive(Deserialize)]
+            struct P {
+                plan: RequestPlan,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let rec = state.engine.send(p.plan).await.map_err(engine_err)?;
+            serde_json::to_value(rec).map_err(ser_err)
+        }
+
+        "engine.sendBatch" => {
+            #[derive(Deserialize)]
+            struct P {
+                strategy: SyncStrategy,
+                items: Vec<RequestPlan>,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let mut gate = state.engine.batch(p.strategy);
+            for item in p.items {
+                gate.queue(item);
+            }
+            let res = gate.release().await.map_err(engine_err)?;
+            serde_json::to_value(res).map_err(ser_err)
+        }
+
+        "engine.setRateBudgets" => {
+            #[derive(Deserialize)]
+            struct P {
+                budgets: Vec<RateBudget>,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            state.engine.set_rate_budgets(p.budgets).await;
+            Ok(json!({ "ok": true }))
+        }
+
+        "payloads.put" => {
+            #[derive(Deserialize)]
+            struct P {
+                items: Vec<String>,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let (sha256, count) = state.engine.payload_store().put(p.items).await;
+            Ok(json!({ "sha256": sha256, "count": count }))
+        }
+
+        "payloads.has" => {
+            #[derive(Deserialize)]
+            struct P {
+                sha256: String,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let count = state.engine.payload_store().has(&p.sha256).await;
+            Ok(json!({ "exists": count.is_some(), "count": count }))
+        }
+
+        "jobs.create" => {
+            #[derive(Deserialize)]
+            struct P {
+                spec: ScanJobSpec,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let (job_id, status) = state.create_job(p.spec).await.map_err(engine_err)?;
+            Ok(json!({ "jobId": job_id, "status": status }))
+        }
+
+        "jobs.list" => {
+            let jobs = state.list_jobs().await;
+            Ok(json!({ "jobs": jobs }))
+        }
+
+        "jobs.get" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                job_id: String,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let h = state
+                .get_job(&p.job_id)
+                .await
+                .ok_or_else(|| (-32004, format!("job not found: {}", p.job_id)))?;
+            let snap = h.status().await;
+            serde_json::to_value(snap).map_err(ser_err)
+        }
+
+        "jobs.pause" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                job_id: String,
+                reason: Option<String>,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let status = state.pause_job(&p.job_id, p.reason).await.map_err(engine_err)?;
+            Ok(json!({ "ok": true, "status": status }))
+        }
+
+        "jobs.resume" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                job_id: String,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let status = state.resume_job(&p.job_id).await.map_err(engine_err)?;
+            Ok(json!({ "ok": true, "status": status }))
+        }
+
+        "jobs.updateRate" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                job_id: String,
+                rate: RatePolicy,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            state
+                .update_job_rate(&p.job_id, p.rate)
+                .await
+                .map_err(engine_err)?;
+            Ok(json!({ "ok": true }))
+        }
+
+        "jobs.updateSessionSlot" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                job_id: String,
+                slot_id: String,
+                update: SessionSlotUpdate,
+                #[serde(default = "default_true")]
+                auto_resume_slot: bool,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            state
+                .update_job_session_slot(&p.job_id, &p.slot_id, p.update, p.auto_resume_slot)
+                .await
+                .map_err(engine_err)?;
+            Ok(json!({ "ok": true }))
+        }
+
+        "jobs.cancel" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                job_id: String,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let status = state.cancel_job(&p.job_id).await.map_err(engine_err)?;
+            Ok(json!({ "ok": true, "status": status }))
+        }
+
+        // --- Interactive Managed Sessions ---
+        "sessions.open" => {
+            #[derive(Deserialize)]
+            struct P {
+                name: String,
+                #[serde(default)]
+                safety: SafetyPolicy,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let (session_id, job_id) = state
+                .open_session(p.name, p.safety)
+                .await
+                .map_err(engine_err)?;
+            Ok(json!({ "sessionId": session_id, "jobId": job_id }))
+        }
+
+        "sessions.send" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                session_id: String,
+                plan: RequestPlan,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let rec = state
+                .session_send(&p.session_id, p.plan)
+                .await
+                .map_err(engine_err)?;
+            serde_json::to_value(rec).map_err(ser_err)
+        }
+
+        "sessions.batch" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                session_id: String,
+                strategy: SyncStrategy,
+                items: Vec<RequestPlan>,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let res = state
+                .session_batch(&p.session_id, p.strategy, p.items)
+                .await
+                .map_err(engine_err)?;
+            serde_json::to_value(res).map_err(ser_err)
+        }
+
+        "sessions.close" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                session_id: String,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let completed = state.close_session(&p.session_id).await.map_err(engine_err)?;
+            Ok(json!({ "ok": true, "completed": completed }))
+        }
+
+        // --- SQLite Result Querying & WASMS HAR 1.2 Export ---
+        "results.query" => {
+            let filter: ExchangeQueryFilter = serde_json::from_value(params).map_err(bad_params)?;
+            let rows = state.sqlite.query_summaries(&filter).map_err(engine_err)?;
+            Ok(json!({ "rows": rows }))
+        }
+
+        "results.getExchange" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                exchange_id: String,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let rec = state
+                .sqlite
+                .get_exchange(&p.exchange_id)
+                .map_err(engine_err)?
+                .ok_or_else(|| (-32004, format!("exchange not found: {}", p.exchange_id)))?;
+            serde_json::to_value(rec).map_err(ser_err)
+        }
+
+        "results.summary" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                job_id: String,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let rows = state
+                .sqlite
+                .query_summaries(&ExchangeQueryFilter {
+                    job_id: Some(p.job_id),
+                    ..Default::default()
+                })
+                .map_err(engine_err)?;
+            let mut by_status: BTreeMap<String, usize> = BTreeMap::new();
+            let mut by_body_sha: BTreeMap<String, usize> = BTreeMap::new();
+            for r in &rows {
+                let s = r
+                    .status_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "error".into());
+                *by_status.entry(s).or_insert(0) += 1;
+                *by_body_sha.entry(r.body_sha256.clone()).or_insert(0) += 1;
+            }
+            Ok(json!({
+                "total": rows.len(),
+                "byStatus": by_status,
+                "uniqueBodies": by_body_sha.len()
+            }))
+        }
+
+        "results.exportHar" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                job_id: String,
+                exchange_ids: Option<Vec<String>>,
+                redaction: Option<WasmsRedactionRules>,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let ids: Vec<String> = match p.exchange_ids {
+                Some(list) => list,
+                None => state
+                    .sqlite
+                    .query_summaries(&ExchangeQueryFilter {
+                        job_id: Some(p.job_id),
+                        ..Default::default()
+                    })
+                    .map_err(engine_err)?
+                    .into_iter()
+                    .map(|r| r.exchange_id)
+                    .collect(),
+            };
+            let mut entries = Vec::with_capacity(ids.len());
+            let mut hashes = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(rec) = state.sqlite.get_exchange(&id).map_err(engine_err)? {
+                    let har = exchange_to_wasms_har(&rec, p.redaction.as_ref(), "http-engine");
+                    hashes.push(har.hash.clone());
+                    entries.push(har);
+                }
+            }
+            Ok(json!({ "entries": entries, "hashes": hashes }))
+        }
+
+        other => Err((-32601, format!("method not found: {other}"))),
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn bad_params(e: serde_json::Error) -> (i32, String) {
+    (-32602, format!("invalid params: {e}"))
+}
+
+fn engine_err(e: engine_core::EngineError) -> (i32, String) {
+    (-32000, e.to_string())
+}
+
+fn ser_err(e: serde_json::Error) -> (i32, String) {
+    (-32603, format!("serialization error: {e}"))
+}

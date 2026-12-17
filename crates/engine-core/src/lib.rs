@@ -21,10 +21,11 @@ pub use job::{
     ExtractSource, ExtractTarget, Extractor, FlowSpec, FlowStep, HashAlg, HealthSnapshot,
     JobSnapshot, JobState, JobSummary, LatencyDriftRule, LatencyStat, MetricField,
     PayloadIterationSpec, PayloadSource, PauseReason, RateBudget, RateBudgetKey, RatePolicy,
-    RunOutcome, SafetyPolicy, ScanJobSpec, SessionPlacement, SessionSlotSpec, SessionSlotUpdate,
-    SessionVerifyCheck, SlotConnectionAffinity, StepAction, StepBinding, TemplateTarget,
-    TemplatedStepRequest, TransitionAction, TransitionRule, TriggerAction, TriggerRule,
-    ValueTransform, VarScope, WorkloadSpec, SCAN_IR_VERSION,
+    RunOutcome, SafetyPolicy, ScanJobSpec, ScriptLanguage, ScriptLimits, ScriptSpec,
+    SessionPlacement, SessionSlotSpec, SessionSlotUpdate, SessionVerifyCheck,
+    SlotConnectionAffinity, StepAction, StepBinding, TemplateTarget, TemplatedStepRequest,
+    TransitionAction, TransitionRule, TriggerAction, TriggerRule, ValueTransform, VarScope,
+    WorkloadSpec, SCAN_IR_VERSION,
 };
 
 pub use derived::{

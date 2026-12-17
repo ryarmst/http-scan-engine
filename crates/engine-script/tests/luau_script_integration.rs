@@ -1,0 +1,213 @@
+use std::sync::Arc;
+
+use engine_client::{HttpEngine, HttpEngineBuilder, MemorySink};
+use engine_core::{JobState, RatePolicy, SafetyPolicy, ScriptLanguage, ScriptLimits, ScriptSpec};
+use engine_script::{LuauRuntime, ScriptRuntime};
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+async fn spawn_echo_server() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let path = raw
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                let body = if path == "/init" {
+                    r#"<input name="_csrf" value="nonce_99">"#.to_string()
+                } else {
+                    let has_sig = raw.contains("X-Sig:");
+                    format!(r#"{{"path":"{path}","signed":{has_sig}}}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn luau_multi_step_extract_hmac_and_gate_release() {
+    let addr = spawn_echo_server().await;
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+    let source = r#"
+function run(ctx, args)
+    local init = ctx:send(http.get(args.base_url .. "/init"))
+    local csrf = extract.regex(init.body, 'value="([^"]+)"', 1)
+    assert(csrf == "nonce_99", "expected extracted csrf")
+
+    local sig = crypto.hmac_sha256_hex(args.key, csrf)
+    assert(#sig == 64, "expected 64-char hex HMAC")
+
+    for i = 1, 5 do
+        local req = http.post(args.base_url .. "/redeem/" .. tostring(i))
+            :with_header("X-Sig", sig)
+            :with_json({ attempt = i, csrf = csrf })
+        ctx:queue(req, "race")
+    end
+
+    local batch = ctx:open_gate("race", { strategy = "http1_last_byte_sync", tail_bytes = 1 })
+    assert(#batch.exchanges == 5, "expected 5 gate exchanges")
+    for _, ex in ipairs(batch.exchanges) do
+        assert(ex.status_code == 200)
+        assert(extract.json_path(ex.body, "$.signed") == "true")
+        ctx:emit_tag(ex.exchange_id, "luau-hit", true)
+    end
+end
+"#;
+
+    let runtime = LuauRuntime::new();
+    let program = runtime
+        .compile(ScriptSpec {
+            language: ScriptLanguage::Luau,
+            source: source.into(),
+            args: json!({ "base_url": base_url, "key": "secret" }),
+            limits: ScriptLimits::default(),
+        })
+        .unwrap();
+
+    let engine = HttpEngineBuilder::new().build().unwrap();
+    let sink = Arc::new(MemorySink::new());
+    let handle = engine
+        .start_program(
+            "luau-race",
+            RatePolicy::default(),
+            SafetyPolicy::disabled(),
+            Vec::new(),
+            program,
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+
+    let summary = handle.wait().await.unwrap();
+    assert_eq!(summary.final_state, JobState::Completed);
+    // 1 init + 5 gated exchanges = 6 recorded exchanges, 5 tags emitted.
+    assert_eq!(summary.completed, 6);
+    assert_eq!(summary.trigger_hits, 5);
+    assert_eq!(sink.records_snapshot().len(), 6);
+}
+
+#[tokio::test]
+async fn luau_sandbox_blocks_io_and_stops_infinite_loops() {
+    let runtime = LuauRuntime::new();
+    let engine = HttpEngineBuilder::new().build().unwrap();
+    let sink = Arc::new(MemorySink::new());
+
+    // 1. Confirm `io` and `os.execute` are absent in sandbox.
+    let sandbox_check = runtime
+        .compile(ScriptSpec {
+            language: ScriptLanguage::Luau,
+            source: r#"
+function run(ctx, args)
+    assert(io == nil, "io must not exist in sandbox")
+    assert(package == nil, "package must not exist in sandbox")
+end
+"#
+            .into(),
+            args: json!({}),
+            limits: ScriptLimits::default(),
+        })
+        .unwrap();
+    let h1 = engine
+        .start_program(
+            "sandbox-check",
+            RatePolicy::default(),
+            SafetyPolicy::disabled(),
+            Vec::new(),
+            sandbox_check,
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h1.wait().await.unwrap().final_state, JobState::Completed);
+
+    // 2. Infinite loop must abort cleanly via Luau VM interrupt timeout.
+    let inf_loop = runtime
+        .compile(ScriptSpec {
+            language: ScriptLanguage::Luau,
+            source: "function run(ctx, args) while true do end end".into(),
+            args: json!({}),
+            limits: ScriptLimits {
+                max_memory_bytes: 16 * 1024 * 1024,
+                timeout_ms: 150,
+            },
+        })
+        .unwrap();
+    let h2 = engine
+        .start_program(
+            "inf-loop",
+            RatePolicy::default(),
+            SafetyPolicy::disabled(),
+            Vec::new(),
+            inf_loop,
+            sink,
+        )
+        .await
+        .unwrap();
+    let res = h2.wait().await;
+    assert!(res.is_err(), "infinite loop must fail with timeout error");
+}
+
+#[tokio::test]
+async fn luau_script_inherits_scope_guardrail() {
+    let runtime = LuauRuntime::new();
+    let program = runtime
+        .compile(ScriptSpec {
+            language: ScriptLanguage::Luau,
+            source: r#"
+function run(ctx, args)
+    ctx:send(http.get("http://blocked.evil.test/steal"))
+end
+"#
+            .into(),
+            args: json!({}),
+            limits: ScriptLimits::default(),
+        })
+        .unwrap();
+
+    let mut safety = SafetyPolicy::disabled();
+    safety.scope_allowlist = vec![r"^http://127\.0\.0\.1:".into()];
+
+    let engine = HttpEngineBuilder::new().build().unwrap();
+    let sink = Arc::new(MemorySink::new());
+    let handle = engine
+        .start_program(
+            "scope-test",
+            RatePolicy::default(),
+            safety,
+            Vec::new(),
+            program,
+            sink,
+        )
+        .await
+        .unwrap();
+
+    let err = handle.wait().await.unwrap_err();
+    assert!(err.to_string().contains("scope guardrail"));
+}

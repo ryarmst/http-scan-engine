@@ -182,6 +182,40 @@ pub struct TemplateTarget {
     pub attack_mode: CombinatorMode,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptLanguage {
+    #[default]
+    Luau,
+    Js,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScriptLimits {
+    pub max_memory_bytes: usize,
+    pub timeout_ms: u64,
+}
+
+impl Default for ScriptLimits {
+    fn default() -> Self {
+        Self {
+            max_memory_bytes: 64 * 1024 * 1024,
+            timeout_ms: 60_000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScriptSpec {
+    #[serde(default)]
+    pub language: ScriptLanguage,
+    pub source: String,
+    #[serde(default)]
+    pub args: serde_json::Value,
+    #[serde(default)]
+    pub limits: ScriptLimits,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkloadSpec {
@@ -214,6 +248,7 @@ pub enum WorkloadSpec {
         teardown: Vec<FlowStep>,
     },
     Flow(FlowSpec),
+    Script(ScriptSpec),
 }
 
 // --- Declarative Multi-Step FlowSpec ---

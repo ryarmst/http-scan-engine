@@ -6,7 +6,15 @@ license.workspace = true
 
 [dependencies]
 engine-core.workspace = true
+engine-client.workspace = true
 async-trait.workspace = true
-serde.workspace = true
+base64.workspace = true
+bytes.workspace = true
+hex.workspace = true
+hmac.workspace = true
+mlua.workspace = true
+regex.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+ulid.workspace = true

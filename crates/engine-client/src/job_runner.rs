@@ -877,6 +877,9 @@ pub async fn spawn_scan_job(
             WorkloadSpec::Flow(flow_spec) => {
                 execute_flow_spec(&ctx, flow_spec, &resolved_payloads).await
             }
+            WorkloadSpec::Script(_) => Err(EngineError::UnsupportedProtocol(
+                "WorkloadSpec::Script must be compiled with `engine-script` (LuauRuntime) and run via `start_program`".into(),
+            )),
         };
 
         let _ = inner_task.sink.flush().await;

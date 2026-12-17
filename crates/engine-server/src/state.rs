@@ -1,0 +1,430 @@
+//! Shared daemon state: engine, SQLite store, active jobs, interactive managed sessions,
+//! and real-time WebSocket broadcast bus.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use engine_client::{
+    DefaultHttpEngine, ExchangeSink, FanoutSink, HttpEngine, HttpEngineBuilder, JobHandle,
+    SqliteSink,
+};
+use engine_core::{
+    EngineError, EngineEvent, ExchangeRecord, JobId, JobSnapshot, JobState, PauseReason,
+    RatePolicy, RequestPlan, SafetyPolicy, ScanJobSpec, ScopeGuardrail, SessionSlotUpdate,
+    SyncStrategy, WorkloadSpec,
+};
+use engine_script::{LuauRuntime, ScriptRuntime};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, Mutex};
+use ulid::Ulid;
+
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    pub auth_token: String,
+    pub allowed_origins: Vec<String>,
+    pub sqlite_path: Option<String>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            auth_token: uuid::Uuid::new_v4().simple().to_string(),
+            allowed_origins: vec![
+                "http://localhost:5173".into(),
+                "http://127.0.0.1:5173".into(),
+            ],
+            sqlite_path: None,
+        }
+    }
+}
+
+/// Real-time message broadcast to subscribed WebSocket clients.
+#[derive(Clone, Debug)]
+pub enum BusMessage {
+    Event {
+        job_id: String,
+        channel: &'static str,
+        event: EngineEvent,
+    },
+    Exchange {
+        job_id: String,
+        summary: LiveExchangeSummary,
+        full: Arc<ExchangeRecord>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveExchangeSummary {
+    pub exchange_id: String,
+    pub job_id: Option<String>,
+    pub sequence: u64,
+    pub session_slot: Option<String>,
+    pub interaction_id: Option<String>,
+    pub state_id: Option<String>,
+    pub is_baseline: bool,
+    pub status_code: Option<u16>,
+    pub protocol: String,
+    pub ttfb_us: Option<u64>,
+    pub total_us: u64,
+    pub response_body_bytes: u64,
+    pub body_sha256: String,
+    pub trigger_hits: Vec<String>,
+}
+
+impl From<&ExchangeRecord> for LiveExchangeSummary {
+    fn from(r: &ExchangeRecord) -> Self {
+        Self {
+            exchange_id: r.exchange_id.prefixed(),
+            job_id: r.job_id.map(|j| j.prefixed()),
+            sequence: r.sequence,
+            session_slot: r.session_slot.clone(),
+            interaction_id: r.attribution.interaction_id.clone(),
+            state_id: r.attribution.state_id.clone(),
+            is_baseline: r.attribution.is_baseline,
+            status_code: r.metrics.status_code,
+            protocol: r.metrics.protocol.as_str().to_string(),
+            ttfb_us: r.metrics.timings.ttfb.map(|d| d.as_micros() as u64),
+            total_us: r.metrics.timings.total.as_micros() as u64,
+            response_body_bytes: r.metrics.response_body_decoded_bytes,
+            body_sha256: r
+                .metrics
+                .body_sha256
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            trigger_hits: r
+                .trigger_hits
+                .iter()
+                .map(|h| h.rule_id.clone())
+                .collect(),
+        }
+    }
+}
+
+/// Sink adapter forwarding exchanges and events onto the daemon's WebSocket broadcast bus.
+struct BusSink {
+    job_id_str: String,
+    tx: broadcast::Sender<BusMessage>,
+}
+
+#[async_trait]
+impl ExchangeSink for BusSink {
+    async fn on_exchange(&self, record: Arc<ExchangeRecord>) -> Result<(), EngineError> {
+        let summary = LiveExchangeSummary::from(&*record);
+        let _ = self.tx.send(BusMessage::Exchange {
+            job_id: self.job_id_str.clone(),
+            summary,
+            full: record,
+        });
+        Ok(())
+    }
+
+    async fn on_event(&self, event: &EngineEvent) -> Result<(), EngineError> {
+        let channel = match event {
+            EngineEvent::JobLifecycle { .. } => "lifecycle",
+            EngineEvent::SafetyAlert { .. }
+            | EngineEvent::SlotAuthExpired { .. }
+            | EngineEvent::SlotResumed { .. } => "safety",
+            EngineEvent::Telemetry { .. } => "telemetry",
+            EngineEvent::TriggerMatched { .. } => "exchanges",
+        };
+        let _ = self.tx.send(BusMessage::Event {
+            job_id: self.job_id_str.clone(),
+            channel,
+            event: event.clone(),
+        });
+        Ok(())
+    }
+}
+
+/// Interactive managed session driven externally by a Python/TS Orchestrator or agent.
+pub struct ManagedSession {
+    pub session_id: String,
+    pub job_id: JobId,
+    pub name: String,
+    pub guardrail: ScopeGuardrail,
+    pub sequence: AtomicU64,
+    pub completed: AtomicU64,
+}
+
+pub struct ServerState {
+    pub config: ServerConfig,
+    pub engine: DefaultHttpEngine,
+    pub sqlite: Arc<SqliteSink>,
+    pub luau: LuauRuntime,
+    pub bus_tx: broadcast::Sender<BusMessage>,
+    pub jobs: Mutex<HashMap<String, Arc<JobHandle>>>,
+    pub completed_snapshots: Mutex<HashMap<String, JobSnapshot>>,
+    pub sessions: Mutex<HashMap<String, Arc<ManagedSession>>>,
+}
+
+impl ServerState {
+    pub fn new(config: ServerConfig) -> Result<Arc<Self>, EngineError> {
+        let engine = HttpEngineBuilder::new().build()?;
+        let sqlite = match &config.sqlite_path {
+            Some(path) => Arc::new(SqliteSink::open(path)?),
+            None => Arc::new(SqliteSink::open_in_memory()?),
+        };
+        let (bus_tx, _) = broadcast::channel(1024);
+
+        Ok(Arc::new(Self {
+            config,
+            engine,
+            sqlite,
+            luau: LuauRuntime::new(),
+            bus_tx,
+            jobs: Mutex::new(HashMap::new()),
+            completed_snapshots: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    pub async fn create_job(&self, mut spec: ScanJobSpec) -> Result<(String, JobSnapshot), EngineError> {
+        let job_id = spec.job_id.unwrap_or_else(JobId::new);
+        spec.job_id = Some(job_id);
+        let job_id_str = job_id.prefixed();
+
+        let bus_sink = Arc::new(BusSink {
+            job_id_str: job_id_str.clone(),
+            tx: self.bus_tx.clone(),
+        });
+        let fanout = Arc::new(FanoutSink::new(vec![self.sqlite.clone(), bus_sink]));
+
+        // Save initial checkpoint in SQLite.
+        let spec_json = serde_json::to_string(&spec)
+            .map_err(|e| EngineError::Serialization(e.to_string()))?;
+        let _ = self
+            .sqlite
+            .save_checkpoint(job_id, &spec.name, "running", 0, &spec_json);
+
+        let handle = match spec.workload {
+            WorkloadSpec::Script(script_spec) => {
+                let program = self.luau.compile(script_spec)?;
+                self.engine
+                    .start_program(
+                        spec.name,
+                        spec.rate,
+                        spec.safety,
+                        spec.session_slots,
+                        program,
+                        fanout,
+                    )
+                    .await?
+            }
+            _ => self.engine.start_job(spec, fanout).await?,
+        };
+
+        // Note: `start_program` creates its own JobId, so use `handle.id()` as canonical key.
+        let canonical_id = handle.id().prefixed();
+        let snap = handle.status().await;
+        self.jobs
+            .lock()
+            .await
+            .insert(canonical_id.clone(), Arc::new(handle));
+        Ok((canonical_id, snap))
+    }
+
+    pub async fn get_job(&self, job_id: &str) -> Option<Arc<JobHandle>> {
+        self.jobs.lock().await.get(job_id).cloned()
+    }
+
+    pub async fn list_jobs(&self) -> Vec<JobSnapshot> {
+        let handles: Vec<Arc<JobHandle>> = self.jobs.lock().await.values().cloned().collect();
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            out.push(h.status().await);
+        }
+        out
+    }
+
+    pub async fn pause_job(&self, job_id: &str, reason: Option<String>) -> Result<JobSnapshot, EngineError> {
+        let h = self
+            .get_job(job_id)
+            .await
+            .ok_or_else(|| EngineError::InvalidTarget(format!("job not found: {job_id}")))?;
+        h.pause(PauseReason::operator(
+            reason.unwrap_or_else(|| "paused via control plane".into()),
+        ))
+        .await?;
+        Ok(h.status().await)
+    }
+
+    pub async fn resume_job(&self, job_id: &str) -> Result<JobSnapshot, EngineError> {
+        let h = self
+            .get_job(job_id)
+            .await
+            .ok_or_else(|| EngineError::InvalidTarget(format!("job not found: {job_id}")))?;
+        h.resume().await?;
+        Ok(h.status().await)
+    }
+
+    pub async fn update_job_rate(&self, job_id: &str, rate: RatePolicy) -> Result<(), EngineError> {
+        let h = self
+            .get_job(job_id)
+            .await
+            .ok_or_else(|| EngineError::InvalidTarget(format!("job not found: {job_id}")))?;
+        h.update_rate(rate).await
+    }
+
+    pub async fn update_job_session_slot(
+        &self,
+        job_id: &str,
+        slot_id: &str,
+        update: SessionSlotUpdate,
+        auto_resume_slot: bool,
+    ) -> Result<(), EngineError> {
+        let h = self
+            .get_job(job_id)
+            .await
+            .ok_or_else(|| EngineError::InvalidTarget(format!("job not found: {job_id}")))?;
+        h.update_session_slot(slot_id, update, auto_resume_slot)
+            .await
+    }
+
+    pub async fn cancel_job(&self, job_id: &str) -> Result<JobSnapshot, EngineError> {
+        let h = self
+            .get_job(job_id)
+            .await
+            .ok_or_else(|| EngineError::InvalidTarget(format!("job not found: {job_id}")))?;
+        h.cancel().await?;
+        Ok(h.status().await)
+    }
+
+    // --- Interactive Managed Sessions ---
+
+    pub async fn open_session(
+        &self,
+        name: String,
+        safety: SafetyPolicy,
+    ) -> Result<(String, String), EngineError> {
+        let guardrail = ScopeGuardrail::new(
+            &safety.scope_allowlist,
+            &safety.scope_excludes,
+            safety.max_safety_class,
+        )?;
+        let session_id = format!("sess_{}", Ulid::new());
+        let job_id = JobId::new();
+        let sess = Arc::new(ManagedSession {
+            session_id: session_id.clone(),
+            job_id,
+            name,
+            guardrail,
+            sequence: AtomicU64::new(0),
+            completed: AtomicU64::new(0),
+        });
+        self.sessions
+            .lock()
+            .await
+            .insert(session_id.clone(), sess);
+        let _ = self.bus_tx.send(BusMessage::Event {
+            job_id: job_id.prefixed(),
+            channel: "lifecycle",
+            event: EngineEvent::JobLifecycle {
+                job_id,
+                state: JobState::Running,
+                reason: Some(format!("interactive session {session_id} opened")),
+                ts: Utc::now(),
+            },
+        });
+        Ok((session_id, job_id.prefixed()))
+    }
+
+    pub async fn session_send(
+        &self,
+        session_id: &str,
+        plan: RequestPlan,
+    ) -> Result<ExchangeRecord, EngineError> {
+        let sess = self
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| EngineError::InvalidTarget(format!("session not found: {session_id}")))?;
+
+        let url = plan.effective_url();
+        sess.guardrail
+            .check_url_and_safety(&url, plan.options.safety_class)?;
+        self.engine
+            .rate_budgets()
+            .acquire(&plan.target.host, plan.options.session_slot.as_deref())
+            .await;
+
+        let mut rec = self.engine.send(plan).await?;
+        rec.job_id = Some(sess.job_id);
+        rec.sequence = sess.sequence.fetch_add(1, Ordering::Relaxed);
+        sess.completed.fetch_add(1, Ordering::Relaxed);
+
+        let arc = Arc::new(rec.clone());
+        self.sqlite.on_exchange(arc.clone()).await?;
+        let _ = self.bus_tx.send(BusMessage::Exchange {
+            job_id: sess.job_id.prefixed(),
+            summary: LiveExchangeSummary::from(&rec),
+            full: arc,
+        });
+        Ok(rec)
+    }
+
+    pub async fn session_batch(
+        &self,
+        session_id: &str,
+        strategy: SyncStrategy,
+        items: Vec<RequestPlan>,
+    ) -> Result<engine_core::BatchResult, EngineError> {
+        let sess = self
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| EngineError::InvalidTarget(format!("session not found: {session_id}")))?;
+
+        for item in &items {
+            sess.guardrail
+                .check_url_and_safety(&item.effective_url(), item.options.safety_class)?;
+        }
+
+        let mut gate = self.engine.batch(strategy);
+        for item in items {
+            gate.queue(item);
+        }
+        let mut res = gate.release().await?;
+        for ex in &mut res.exchanges {
+            ex.job_id = Some(sess.job_id);
+            ex.sequence = sess.sequence.fetch_add(1, Ordering::Relaxed);
+            sess.completed.fetch_add(1, Ordering::Relaxed);
+            let arc = Arc::new(ex.clone());
+            self.sqlite.on_exchange(arc.clone()).await?;
+            let _ = self.bus_tx.send(BusMessage::Exchange {
+                job_id: sess.job_id.prefixed(),
+                summary: LiveExchangeSummary::from(&*ex),
+                full: arc,
+            });
+        }
+        Ok(res)
+    }
+
+    pub async fn close_session(&self, session_id: &str) -> Result<u64, EngineError> {
+        let sess = self
+            .sessions
+            .lock()
+            .await
+            .remove(session_id)
+            .ok_or_else(|| EngineError::InvalidTarget(format!("session not found: {session_id}")))?;
+        let completed = sess.completed.load(Ordering::Relaxed);
+        let _ = self.bus_tx.send(BusMessage::Event {
+            job_id: sess.job_id.prefixed(),
+            channel: "lifecycle",
+            event: EngineEvent::JobLifecycle {
+                job_id: sess.job_id,
+                state: JobState::Completed,
+                reason: Some(format!("interactive session {session_id} closed")),
+                ts: Utc::now(),
+            },
+        });
+        Ok(completed)
+    }
+}
