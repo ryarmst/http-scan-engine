@@ -1,0 +1,212 @@
+# Safe-Scan Health Monitor, Metrics & Retention
+
+This document specifies:
+1. The **Safe-Scan Health Monitor & Circuit Breaker** that keeps automated scans non-disruptive and controllable in real time.
+2. The **Per-Exchange Metrics Schema** emitted by `http-engine` for downstream analyzers and UI tables.
+3. The **Bounded Retention Policy** for high-volume scans (10k–1M+ exchanges).
+
+---
+
+## 1. Safe-Scan Health Monitor & Circuit Breaker
+
+Automated scans can inadvertently overload an application server, trip rate limiters/WAFs, or waste thousands of requests after a session expires. The Health Monitor runs inline inside `engine-client`'s job scheduler with minimal overhead.
+
+### 1.1 State Machine
+
+```text
+                ┌──────────────────┐
+                │   Calibrating    │  (Collect first N baseline samples;
+                └────────┬─────────┘   skip drift checks until min_samples met)
+                         │ baseline established
+                         ▼
+                ┌──────────────────┐
+      ┌────────►│      Closed      │  (Normal dispatch at configured RPS/concurrency)
+      │         └────┬────────┬────┘
+      │              │        │
+  recovery /    soft breach  hard breach (or manual/trigger pause)
+  resume             │        │
+      │              ▼        │
+      │    ┌────────────────┐ │
+      ├────┤   Throttled    ├─┤  (Step down RPS & concurrency by backoff factor,
+      │    └────────────────┘ │   e.g. 50% -> 25%; monitor recovery window)
+      │                       ▼
+      │             ┌──────────────────┐
+      └─────────────┤   Open (Paused)  │  (New dispatch halted; in-flight drained;
+      manual resume └────────┬─────────┘   WS `safety_alert` emitted; optional
+      or probe OK            │             canary probe checks recovery)
+                             ▼ (if max_pauses exceeded or action == Abort)
+                    ┌──────────────────┐
+                    │     Aborted      │
+                    └──────────────────┘
+```
+
+### 1.2 Monitored Signals & Rules
+
+| Monitor | Metric Tracked | Default Safe Threshold | Behavior |
+| :--- | :--- | :--- | :--- |
+| **Latency Drift (Per-Endpoint)** | Rolling window `p50` / `p95` TTFB vs. calibrated baseline keyed by `baseline_key` (e.g. `attribution.interaction_id` or method+path template). Requests with `exclude_from_drift: true` are skipped; requests with `expected_delay` are compared against `baseline + expected_delay`. | Soft: `2.0x` baseline (and `> +150ms`) → **Throttle**.<br>Hard: `3.5x` baseline (and `> +500ms`) over `>= 20` samples → **Pause**. | Catches server saturation and DB lock contention without mixing fast and slow endpoints or tripping on intentional time-delay checks (e.g., `SLEEP(5)`). |
+| **Transport / Timeout Spikes** | Consecutive connection resets/timeouts or rolling failure rate | `>= 10` consecutive errors OR `> 15%` error rate in last 50 requests → **Pause**. | Prevents hammering an unreachable or rebooting target. |
+| **5xx Server Errors** | Rolling `5xx` ratio (distinguished from expected baseline 5xx if any) | `> 20%` `5xx` in last 50 requests (unless explicitly exempted by check type) → **Throttle** then **Pause**. | Detects server instability / crash loops. |
+| **Rate-Limit (`429` / `Retry-After`) & Engine-Wide Budgets** | HTTP `429` count + `Retry-After` header parsing, plus **engine-wide keyed `RateBudget`s** spanning concurrent jobs (keyed by `Host`, `SessionSlot`, `Global`, or custom key — seeded from WASMS `Control.rateLimits`). | On `429`: respect `Retry-After` cooldown or step down RPS; `>= 5` `429`s in 30s → **Throttle / Pause**. | Prevents multiple concurrent jobs from collectively exceeding a host or per-user rate limit. |
+| **Session Expiry Verification** | Slot `suspect_expired` `Criterion` + single-flight `verify_session` check | Only pauses the specific **`SessionSlot`** if `verify_session` fails (or if no verifier is configured). | Prevents expected `401`/`403` authorization denials from falsely pausing an authorization-matrix scan. |
+| **Custom `blockSignature` Triggers** | Unified WASMS `Criterion` (`simple`, `regex`, `jsonpath`, `xpath`) | Configurable per rule: `TagOnly`, `PinEvidence`, `Throttle`, `Pause`, `Abort`. | Supports HTTP 200 GraphQL/JSON WAF denials as well as status/header blocks. |
+| **Scope Allowlist, Excludes & Safety Classes** | `scope_allowlist` (required match when non-empty) + `scope_excludes` + `SafetyClass` ceiling (`max_safety_class`). | Any out-of-scope URL (including **every redirect hop**) or request above `max_safety_class` → **Refused before socket write**. | Defense-in-depth enforcement of WASMS ADR 0017 (`TargetScope` + `Interaction.safety`). |
+
+### 1.3 Pause, In-Flight & Retry Semantics
+
+To avoid ambiguity or duplicate/corrupted results during pauses:
+- **User Pause or Health-Monitor Pause (Latency Drift / Error / 5xx / WAF):** New dispatch halts immediately. Requests already in flight drain to completion and are recorded normally into the `ExchangeSink`. The triggering exchange is recorded normally and tagged with its `TriggerHit`.
+- **Session-Slot Auth-Expiry Pause:** Only the affected `SessionSlot`'s queue pauses (other slots keep running). Single-flight verification (`verify_session`) runs once. If confirmed expired:
+  - The triggering exchange is **held (not recorded as a normal scan result)** and re-queued onto the slot once `update_session_slot` completes (up to `max_auth_retries`, emitting an audit `slot_retry` event).
+  - Any other concurrent in-flight requests on that *same* slot that return an expiry signature while the slot is refreshing are likewise held and re-queued once rather than polluting the Analyzer with false failures.
+
+### 1.4 Rust Configuration Model (`SafetyPolicy` & `RateBudget`)
+
+```rust
+/// Engine-wide keyed rate budget shared across all concurrent jobs (mirrors WASMS Control.rateLimits).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RateBudget {
+    pub key: RateBudgetKey,                    // Host(String) | SessionSlot(String) | Global | Custom(String)
+    pub max_requests: u32,
+    pub window: Duration,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SafetyPolicy {
+    pub enabled: bool,
+    pub baseline_samples: usize,               // e.g. 20 per baseline_key
+    pub window_size: usize,                    // e.g. 50 per baseline_key
+    pub latency_drift: Option<LatencyDriftRule>,
+    pub max_error_rate: Option<f32>,           // e.g. 0.15
+    pub max_consecutive_errors: Option<usize>, // e.g. 10
+    pub max_5xx_rate: Option<f32>,             // e.g. 0.20
+    pub respect_retry_after: bool,
+    pub max_429_in_window: Option<usize>,
+    /// Optional lightweight benign request (e.g., GET /health) used while paused
+    /// to verify target recovery before allowing auto-resume.
+    pub recovery_probe: Option<RecoveryProbeConfig>,
+    pub throttle_backoff_factor: f32,          // e.g. 0.5
+    pub min_rps_floor: f64,                    // e.g. 1.0
+    /// Hard pre-send scope allowlist (when non-empty, URL must match at least one pattern; checked on every redirect hop).
+    pub scope_allowlist: Vec<String>,
+    /// Hard pre-send scope excludes (checked on every request and every redirect hop).
+    pub scope_excludes: Vec<String>,
+    /// Defense-in-depth ceiling (refuses any RequestPlan whose `safety_class` exceeds this).
+    pub max_safety_class: SafetyClass,         // Default: StateChanging (or Safe for passive/strict runs)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LatencyDriftRule {
+    pub throttle_multiplier: f64,              // e.g. 2.0
+    pub pause_multiplier: f64,                 // e.g. 3.5
+    pub min_absolute_increase_ms: u64,         // e.g. 200ms floor against low-latency noise
+    pub metric: LatencyStat,                   // P50 | P95 | Ewma
+}
+```
+
+---
+
+## 2. Per-Exchange Metrics Schema (`ExchangeMetrics`)
+
+Computing rich, split metrics *once* as bytes stream off the socket gives downstream Analyzers and UIs instant sorting, filtering, and clustering without re-parsing raw HTTP bodies.
+
+```rust
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExchangeMetrics {
+    // --- Protocol & Status ---
+    pub status_code: Option<u16>,
+    pub protocol: Protocol,
+    pub connection_reused: bool,
+    pub redirect_location: Option<String>,
+    pub content_type: Option<String>,          // Normalized media type (e.g. "application/json")
+    pub content_encoding: Option<String>,      // e.g. "gzip", "br", "zstd"
+
+    // --- Split High-Resolution Timings ---
+    pub timings: TimingReport,
+
+    // --- Split Sizes (Wire vs. Decoded) ---
+    pub request_wire_bytes: u64,               // Exact bytes written on wire (headers + body)
+    pub request_body_bytes: u64,
+    pub response_wire_bytes: u64,              // Exact raw bytes read (status + headers + encoded body)
+    pub response_header_bytes: u64,
+    pub response_body_wire_bytes: u64,         // Compressed/chunked wire body size
+    pub response_body_decoded_bytes: u64,      // Decompressed body size (computed streaming even if truncated)
+
+    // --- Text & Structure Counters (computed streaming over decoded body) ---
+    pub response_header_count: u16,
+    pub response_line_count: u64,
+    pub response_word_count: u64,
+    pub response_char_count: u64,
+
+    // --- Fast Fingerprints for Downstream Clustering / Anomaly Detection ---
+    /// SHA-256 of the full decoded response body (even if stored body was truncated).
+    pub body_sha256: [u8; 32],
+    /// 64-bit locality-sensitive SimHash over tokenized decoded body (enables fast near-duplicate grouping).
+    pub body_simhash: u64,
+    /// Hash of ordered response header names (catches added/missing headers like Set-Cookie, X-Debug, etc.).
+    pub header_names_hash: u64,
+    /// Structural JSON key-shape hash (if JSON) or HTML tag-skeleton hash (if HTML), None otherwise.
+    pub structure_hash: Option<u64>,
+
+    // --- Wire Integrity ---
+    pub anomaly_count: u16,                    // Count of non-fatal RFC ParseAnomalies
+    pub body_truncated: bool,                  // True if stored body hit RetentionPolicy cap
+}
+```
+
+### Split Timing Breakdown (`TimingReport`)
+
+Every duration is measured from a monotonic clock (`std::time::Instant`) wrapped at the transport layer (`InstrumentedStream`):
+
+```rust
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TimingReport {
+    /// Wall-clock UTC start timestamp (for HAR 1.2 & cross-system logs).
+    pub started_at_utc: DateTime<Utc>,
+    /// Monotonic nanosecond offsets relative to engine epoch (for exact intra-batch spread math).
+    pub write_started_mono_ns: u64,
+    pub last_byte_sent_mono_ns: u64,
+    pub first_byte_recv_mono_ns: Option<u64>,
+    pub completed_mono_ns: u64,
+
+    // --- Stage Durations ---
+    pub queue_wait: Duration,                  // Time waiting on semaphore/rate-limiter/gate
+    pub dns: Option<Duration>,                 // None if IP pinned or connection reused
+    pub tcp_connect: Option<Duration>,         // None if connection reused
+    pub tls_handshake: Option<Duration>,       // None if plaintext or reused
+    pub send: Duration,                        // write_started -> last_byte_sent
+    /// Time to First Byte: last_byte_sent -> first_byte_received (critical for timing attacks).
+    pub ttfb: Option<Duration>,
+    /// Server header completion: first_byte_received -> end of headers.
+    pub headers_read: Option<Duration>,
+    /// Body transfer duration: end of headers -> final byte received.
+    pub body_read: Option<Duration>,
+    pub total: Duration,
+}
+```
+
+---
+
+## 3. Bounded Retention Policy (`RetentionPolicy`)
+
+Mirroring **WASMS ADR 0006** so high-volume scans never exhaust memory or disk while preserving exact hashes and pinned evidence:
+
+```rust
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RetentionPolicy {
+    /// Always keep full ExchangeMetrics + headers; cap stored request/response bodies at this limit.
+    pub max_request_body_bytes: usize,         // Default: 256 KiB
+    pub max_response_body_bytes: usize,        // Default: 256 KiB
+    /// Hard streaming decompression cap to protect against gzip/brotli/zstd decompression bombs.
+    /// Exceeding this halts decompression cleanly and records `ParseAnomaly::DecompressionLimitExceeded`.
+    pub max_decoded_body_bytes: usize,         // Default: 16 MiB
+    /// Drop response bodies for static/binary MIME types (images, fonts, video, archives).
+    pub omit_binary_bodies: bool,              // Default: true
+    /// Store verbatim wire bytes only when requested or when a TriggerRule matches.
+    pub store_raw_wire: RawWireRetention,      // Never | MatchedOnly | Always
+    /// Never truncate or drop bodies for exchanges where any `PinEvidence` trigger fired.
+    pub preserve_pinned_full: bool,            // Default: true
+}
+```
+
+Even when a response body is truncated or omitted from storage, **`body_sha256`, `body_simhash`, `response_body_decoded_bytes`, `line_count`, and `word_count` are always computed over the complete stream**, ensuring downstream anomaly detection remains accurate.
