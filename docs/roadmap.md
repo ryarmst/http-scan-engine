@@ -2,6 +2,17 @@
 
 This roadmap builds `http-engine` incrementally in verifiable milestones. Every milestone includes a deterministic local test suite (loopback servers, raw TCP inspection servers, and timing harnesses) so protocol behavior and timing precision are verified without external targets.
 
+## Status Summary
+
+| Milestone | Scope | Status |
+| :--- | :--- | :--- |
+| **Milestone 1** | Foundation, transport, raw HTTP/1.1, last-byte sync | Complete |
+| **Milestone 2** | Unified sans-IO HTTP/2, HPACK, `Http2Profile`, single-packet release | Complete |
+| **Milestone 3** | Scan IR v1, `FlowSpec`, `SessionSlot`s, safe-scan monitor, SQLite/HAR sinks | Complete |
+| **Milestone 4** | Sandboxed Luau scripting (`engine-script`) & JSON-RPC/WS daemon (`engine-server`) | Complete |
+| **Milestone 5** | Browser TLS fingerprinting (`RustlsConnector` + `tls-boring`) & sans-IO HTTP/3 (`engine-h3`) | Complete |
+| **Milestone 6** | Sans-IO RFC 6455 WebSocket engine (`engine-ws`), client & daemon WS sessions | Complete |
+
 ---
 
 ## Milestone 1: Foundation, Transport & Raw HTTP/1.1 (`engine-core`, `engine-transport`, `engine-h1`, `engine-client` v0.1)
