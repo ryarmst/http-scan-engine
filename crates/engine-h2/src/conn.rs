@@ -2,6 +2,8 @@
 //! fingerprinting, `WireRequest::RawFrames`, and atomic single-packet batch release.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -14,6 +16,7 @@ use engine_core::{
 };
 use engine_transport::{mono_now_ns, InstrumentedStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::frame::{
     decode_settings_entries, encode_ping, encode_raw_frame, encode_settings, encode_settings_ack,
@@ -1116,4 +1119,307 @@ pub fn build_h2_header_fields(
     }
 
     out
+}
+
+struct MuxSendCmd {
+    req: WireRequest,
+    target: Target,
+    opts: RequestOptions,
+    connection_reused: bool,
+    conn_timings: H2ConnTimings,
+    reply: oneshot::Sender<Result<H2ExchangeOutput, EngineError>>,
+}
+
+/// Cloneable concurrent multiplexed HTTP/2 client backed by a single background I/O driver task.
+/// Allows up to `max_streams` concurrent requests to share one TCP/TLS+H2 socket with coalesced
+/// writes and zero HPACK lock contention.
+#[derive(Clone)]
+pub struct H2MultiplexClient {
+    tx: mpsc::Sender<MuxSendCmd>,
+    healthy: Arc<AtomicBool>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl H2MultiplexClient {
+    pub fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Relaxed) && !self.tx.is_closed()
+    }
+
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Relaxed)
+    }
+
+    /// Submit an HTTP/2 request on a new stream multiplexed over the shared connection.
+    pub async fn send_request(
+        &self,
+        req: WireRequest,
+        target: Target,
+        opts: RequestOptions,
+        connection_reused: bool,
+        conn_timings: H2ConnTimings,
+    ) -> Result<H2ExchangeOutput, EngineError> {
+        let total_timeout = opts.timeouts.total;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+
+        let cmd = MuxSendCmd {
+            req,
+            target,
+            opts,
+            connection_reused,
+            conn_timings,
+            reply: reply_tx,
+        };
+
+        if self.tx.send(cmd).await.is_err() {
+            self.in_flight.fetch_sub(1, Ordering::Relaxed);
+            return Err(EngineError::ConnectionClosed(
+                "HTTP/2 multiplex driver closed".into(),
+            ));
+        }
+
+        let res = tokio::time::timeout(total_timeout, reply_rx)
+            .await
+            .map_err(|_| EngineError::Timeout {
+                stage: "total",
+                detail: "HTTP/2 multiplexed exchange exceeded total timeout".into(),
+            })?
+            .map_err(|_| {
+                EngineError::ConnectionClosed("HTTP/2 multiplex driver dropped stream".into())
+            })?;
+
+        res
+    }
+}
+
+impl H2Connection {
+    /// Convert this `H2Connection` into a concurrent, cloneable `H2MultiplexClient` driven by a
+    /// dedicated background Tokio task.
+    pub fn into_multiplexed(mut self) -> H2MultiplexClient {
+        let (tx, mut rx) = mpsc::channel::<MuxSendCmd>(256);
+        let healthy = Arc::new(AtomicBool::new(self.is_healthy()));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+
+        let healthy_drv = healthy.clone();
+        let in_flight_drv = in_flight.clone();
+
+        tokio::spawn(async move {
+            let mut pending: HashMap<u32, PendingStreamState> = HashMap::new();
+            let mut responders: HashMap<u32, oneshot::Sender<Result<H2ExchangeOutput, EngineError>>> =
+                HashMap::new();
+            let mut tmp = [0u8; 16384];
+            let mut rx_open = true;
+
+            loop {
+                if !rx_open && pending.is_empty() {
+                    break;
+                }
+
+                // Drain any already-buffered frames before polling the socket.
+                let mut frame_err: Option<EngineError> = None;
+                while let Some(frame) = try_decode_wire_frame(&mut self.read_buf) {
+                    if let Err(e) = self.handle_frame(frame, &mut pending).await {
+                        frame_err = Some(e);
+                        break;
+                    }
+                    flush_completed_mux(&mut pending, &mut responders, &in_flight_drv);
+                }
+                if let Some(e) = frame_err {
+                    healthy_drv.store(false, Ordering::Relaxed);
+                    fail_all_mux(&mut pending, &mut responders, &in_flight_drv, &e.to_string());
+                    break;
+                }
+                healthy_drv.store(self.is_healthy(), Ordering::Relaxed);
+
+                tokio::select! {
+                    maybe_cmd = rx.recv(), if rx_open => {
+                        match maybe_cmd {
+                            Some(first_cmd) => {
+                                // Coalesce all immediately queued commands into ONE socket write!
+                                let mut batch = vec![first_cmd];
+                                while batch.len() < 64 {
+                                    match rx.try_recv() {
+                                        Ok(c) => batch.push(c),
+                                        Err(_) => break,
+                                    }
+                                }
+
+                                let mut out_buf = BytesMut::new();
+                                let mut staged_entries = Vec::with_capacity(batch.len());
+                                let write_started = mono_now_ns();
+
+                                for cmd in batch {
+                                    if !self.is_healthy() {
+                                        in_flight_drv.fetch_sub(1, Ordering::Relaxed);
+                                        let _ = cmd.reply.send(Err(EngineError::ConnectionClosed(
+                                            "HTTP/2 connection received GOAWAY or closed".into(),
+                                        )));
+                                        continue;
+                                    }
+                                    let stream_id = self.alloc_stream_id();
+                                    match self.encode_full_request(stream_id, &cmd.req, &cmd.target) {
+                                        Ok((wire_bytes, req_body_len)) => {
+                                            let sent_request = SentRequest::from_wire(
+                                                cmd.req,
+                                                &wire_bytes,
+                                                cmd.opts.capture_raw_wire,
+                                            );
+                                            out_buf.extend_from_slice(&wire_bytes);
+                                            staged_entries.push((
+                                                stream_id,
+                                                cmd.opts,
+                                                sent_request,
+                                                req_body_len,
+                                                cmd.connection_reused,
+                                                cmd.conn_timings,
+                                                cmd.reply,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            in_flight_drv.fetch_sub(1, Ordering::Relaxed);
+                                            let _ = cmd.reply.send(Err(e));
+                                        }
+                                    }
+                                }
+
+                                if !out_buf.is_empty() {
+                                    let write_res = self.stream.write_all(&out_buf).await;
+                                    let flush_res = if write_res.is_ok() {
+                                        self.stream.flush().await
+                                    } else {
+                                        Ok(())
+                                    };
+                                    let last_sent = mono_now_ns();
+                                    let started_utc = Utc::now();
+                                    let exchange_start = Instant::now();
+
+                                    if let Err(e) = write_res.and(flush_res) {
+                                        healthy_drv.store(false, Ordering::Relaxed);
+                                        let msg = format!("H2 multiplex write failed: {e}");
+                                        for (_, _, _, _, _, _, reply) in staged_entries {
+                                            in_flight_drv.fetch_sub(1, Ordering::Relaxed);
+                                            let _ = reply.send(Err(EngineError::ConnectionClosed(msg.clone())));
+                                        }
+                                        fail_all_mux(&mut pending, &mut responders, &in_flight_drv, &msg);
+                                        break;
+                                    }
+
+                                    for (stream_id, opts, sent_request, req_body_len, connection_reused, conn_timings, reply) in staged_entries {
+                                        let raw_wire_capture = opts.capture_raw_wire.then(BytesMut::new);
+                                        pending.insert(
+                                            stream_id,
+                                            PendingStreamState {
+                                                stream_id,
+                                                opts,
+                                                sent_request,
+                                                req_body_len,
+                                                started_utc,
+                                                exchange_start,
+                                                write_started_mono_ns: write_started,
+                                                last_byte_sent_mono_ns: last_sent,
+                                                first_byte_recv_mono_ns: None,
+                                                headers_done_mono_ns: None,
+                                                conn_timings,
+                                                connection_reused,
+                                                raw_wire_capture,
+                                                header_block_buf: BytesMut::new(),
+                                                awaiting_continuation: false,
+                                                headers_complete: false,
+                                                status_code: None,
+                                                raw_status_line: Bytes::new(),
+                                                headers: Vec::new(),
+                                                trailers: Vec::new(),
+                                                response_header_bytes: 0,
+                                                content_type_norm: None,
+                                                content_encoding: None,
+                                                redirect_location: None,
+                                                body_collector: None,
+                                                stream_recv_unacked: 0,
+                                                anomalies: Vec::new(),
+                                                done: false,
+                                                rst_error: None,
+                                            },
+                                        );
+                                        responders.insert(stream_id, reply);
+                                    }
+                                }
+                            }
+                            None => {
+                                rx_open = false;
+                            }
+                        }
+                    }
+                    read_res = self.stream.read(&mut tmp) => {
+                        match read_res {
+                            Ok(0) => {
+                                healthy_drv.store(false, Ordering::Relaxed);
+                                fail_all_mux(
+                                    &mut pending,
+                                    &mut responders,
+                                    &in_flight_drv,
+                                    "peer closed HTTP/2 connection",
+                                );
+                                break;
+                            }
+                            Ok(n) => {
+                                self.read_buf.extend_from_slice(&tmp[..n]);
+                            }
+                            Err(e) => {
+                                healthy_drv.store(false, Ordering::Relaxed);
+                                fail_all_mux(
+                                    &mut pending,
+                                    &mut responders,
+                                    &in_flight_drv,
+                                    &format!("HTTP/2 read error: {e}"),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            healthy_drv.store(false, Ordering::Relaxed);
+        });
+
+        H2MultiplexClient {
+            tx,
+            healthy,
+            in_flight,
+        }
+    }
+}
+
+fn flush_completed_mux(
+    pending: &mut HashMap<u32, PendingStreamState>,
+    responders: &mut HashMap<u32, oneshot::Sender<Result<H2ExchangeOutput, EngineError>>>,
+    in_flight: &AtomicUsize,
+) {
+    let finished: Vec<u32> = pending
+        .iter()
+        .filter_map(|(&sid, st)| st.done.then_some(sid))
+        .collect();
+    for sid in finished {
+        if let Some(st) = pending.remove(&sid) {
+            in_flight.fetch_sub(1, Ordering::Relaxed);
+            if let Some(tx) = responders.remove(&sid) {
+                let _ = tx.send(st.into_output());
+            }
+        }
+    }
+}
+
+fn fail_all_mux(
+    pending: &mut HashMap<u32, PendingStreamState>,
+    responders: &mut HashMap<u32, oneshot::Sender<Result<H2ExchangeOutput, EngineError>>>,
+    in_flight: &AtomicUsize,
+    msg: &str,
+) {
+    let count = responders.len();
+    pending.clear();
+    for (_, tx) in responders.drain() {
+        let _ = tx.send(Err(EngineError::ConnectionClosed(msg.to_string())));
+    }
+    if count > 0 {
+        in_flight.fetch_sub(count, Ordering::Relaxed);
+    }
 }

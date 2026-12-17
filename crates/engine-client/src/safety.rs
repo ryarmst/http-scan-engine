@@ -314,6 +314,8 @@ impl HealthMonitor {
             window_5xx_rate: ratio_true(&self.status_5xx_window),
             window_429_count: self.status_429_window.iter().filter(|&&b| b).count(),
             effective_rps,
+            current_concurrency: None,
+            observed_rps: None,
         }
     }
 }

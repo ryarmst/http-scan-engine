@@ -17,9 +17,9 @@ pub use criteria::{
     find_xml_element_inner_span, find_xml_element_text, validate_criterion, EvalContext,
 };
 pub use job::{
-    BaselinePolicy, CircuitState, CombinatorMode, CookieJarMode, EngineEvent, ExecutionPolicy,
-    ExtractSource, ExtractTarget, Extractor, FlowSpec, FlowStep, HashAlg, HealthSnapshot,
-    JobSnapshot, JobState, JobSummary, LatencyDriftRule, LatencyStat, MetricField,
+    AutoTunePolicy, BaselinePolicy, CircuitState, CombinatorMode, CookieJarMode, EngineEvent,
+    ExecutionPolicy, ExtractSource, ExtractTarget, Extractor, FlowSpec, FlowStep, HashAlg,
+    HealthSnapshot, JobSnapshot, JobState, JobSummary, LatencyDriftRule, LatencyStat, MetricField,
     PayloadIterationSpec, PayloadSource, PauseReason, RateBudget, RateBudgetKey, RatePolicy,
     RunOutcome, SafetyPolicy, ScanJobSpec, ScriptLanguage, ScriptLimits, ScriptSpec,
     SessionPlacement, SessionSlotSpec, SessionSlotUpdate, SessionVerifyCheck,

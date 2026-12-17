@@ -27,6 +27,9 @@ pub struct ServerConfig {
     pub auth_token: String,
     pub allowed_origins: Vec<String>,
     pub sqlite_path: Option<String>,
+    pub max_idle_per_host: usize,
+    pub max_streams_per_h2_conn: usize,
+    pub max_streams_per_h3_conn: usize,
 }
 
 impl Default for ServerConfig {
@@ -38,6 +41,9 @@ impl Default for ServerConfig {
                 "http://127.0.0.1:5173".into(),
             ],
             sqlite_path: None,
+            max_idle_per_host: 64,
+            max_streams_per_h2_conn: 100,
+            max_streams_per_h3_conn: 100,
         }
     }
 }
@@ -129,7 +135,7 @@ impl ExchangeSink for BusSink {
             EngineEvent::SafetyAlert { .. }
             | EngineEvent::SlotAuthExpired { .. }
             | EngineEvent::SlotResumed { .. } => "safety",
-            EngineEvent::Telemetry { .. } => "telemetry",
+            EngineEvent::Telemetry { .. } | EngineEvent::AutoTuneAdjusted { .. } => "telemetry",
             EngineEvent::TriggerMatched { .. } => "exchanges",
         };
         let _ = self.tx.send(BusMessage::Event {
@@ -167,7 +173,11 @@ pub struct ServerState {
 
 impl ServerState {
     pub fn new(config: ServerConfig) -> Result<Arc<Self>, EngineError> {
-        let engine = HttpEngineBuilder::new().build()?;
+        let engine = HttpEngineBuilder::new()
+            .with_max_idle_per_host(config.max_idle_per_host)
+            .with_max_streams_per_h2_conn(config.max_streams_per_h2_conn)
+            .with_max_streams_per_h3_conn(config.max_streams_per_h3_conn)
+            .build()?;
         let sqlite = match &config.sqlite_path {
             Some(path) => Arc::new(SqliteSink::open(path)?),
             None => Arc::new(SqliteSink::open_in_memory()?),

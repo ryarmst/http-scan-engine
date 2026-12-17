@@ -19,7 +19,10 @@ pub use engine::{DefaultHttpEngine, HttpEngine, HttpEngineBuilder};
 pub use hooks::{EngineHook, RequestContext, WireDirection};
 pub use job_runner::{JobHandle, ProgramJobConfig, ScanContext, ScanProgram};
 pub use pinned::{H1PinnedConnection, H2PinnedConnection, H3PinnedConnection, PinnedConnection};
-pub use rate::{JobRateLimiter, PayloadStore, RateBudgetManager};
+pub use rate::{
+    AutoTuneAdjustment, AutoTuneController, DynamicConcurrencyGate, DynamicConcurrencyPermit,
+    JobRateLimiter, PayloadStore, RateBudgetManager,
+};
 pub use safety::{HealthDecision, HealthMonitor};
 pub use session::{header_placement, parse_set_cookie_pair, SessionSlotManager, SlotObserveOutcome};
 pub use sinks::{

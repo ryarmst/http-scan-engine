@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -17,13 +17,16 @@ use engine_core::{
     TriggerRule, WorkloadSpec,
 };
 use sha2::{Digest, Sha256};
-use tokio::sync::{broadcast, Mutex, Notify, Semaphore};
+use tokio::sync::{broadcast, Mutex, Notify};
+use tokio::task::JoinSet;
 
 use crate::batch::RequestBatch;
 use crate::engine::DefaultHttpEngine;
 use crate::flow::{execute_flow_spec, execute_flow_steps};
 use crate::pinned::PinnedConnection;
-use crate::rate::{JobRateLimiter, PayloadStore, RateBudgetManager};
+use crate::rate::{
+    AutoTuneController, DynamicConcurrencyGate, JobRateLimiter, PayloadStore, RateBudgetManager,
+};
 use crate::safety::{HealthDecision, HealthMonitor};
 use crate::session::{SessionSlotManager, SlotObserveOutcome};
 use crate::sinks::ExchangeSink;
@@ -42,6 +45,8 @@ struct JobControlInner {
     sink: Arc<dyn ExchangeSink>,
     events_tx: broadcast::Sender<EngineEvent>,
     rate_limiter: JobRateLimiter,
+    concurrency_gate: DynamicConcurrencyGate,
+    auto_tune: Mutex<Option<AutoTuneController>>,
     rate_budgets: RateBudgetManager,
     slots: SessionSlotManager,
     health: Mutex<HealthMonitor>,
@@ -89,7 +94,14 @@ impl JobControlInner {
     async fn snapshot(&self) -> JobSnapshot {
         let (state, pause_reason) = self.state.lock().await.clone();
         let eff_rps = self.rate_limiter.effective_rps().await;
-        let health = self.health.lock().await.snapshot(eff_rps);
+        let mut health = self.health.lock().await.snapshot(eff_rps);
+        health.current_concurrency = Some(self.concurrency_gate.limit());
+        if let Some(at) = self.auto_tune.lock().await.as_ref() {
+            let obs = at.last_observed_rps();
+            if obs > 0.0 {
+                health.observed_rps = Some(obs);
+            }
+        }
         let paused_slots = self.slots.paused_slots().await;
         JobSnapshot {
             job_id: self.job_id,
@@ -388,6 +400,8 @@ impl ScanContext {
             match send_res {
                 Err(err) => {
                     self.inner.failed.fetch_add(1, Ordering::Relaxed);
+                    self.observe_auto_tune(None, None, true, None, exclude_from_drift)
+                        .await;
                     let decision = self.inner.health.lock().await.record_transport_error();
                     self.apply_health_decision(decision).await;
                     return Err(err);
@@ -514,6 +528,22 @@ impl ScanContext {
                             exclude_from_drift,
                         );
                         self.apply_health_decision(decision).await;
+
+                        // Update optional closed-loop AutoTuneController.
+                        let retry_after = resp
+                            .headers
+                            .iter()
+                            .find(|h| h.name_eq_ignore_ascii_case(b"retry-after"))
+                            .and_then(|h| h.value_str_lossy().trim().parse::<u64>().ok())
+                            .map(Duration::from_secs);
+                        self.observe_auto_tune(
+                            rec.metrics.timings.ttfb,
+                            resp.status_code,
+                            false,
+                            retry_after,
+                            exclude_from_drift || expected_delay.is_some(),
+                        )
+                        .await;
                     }
 
                     self.inner.completed.fetch_add(1, Ordering::Relaxed);
@@ -521,6 +551,46 @@ impl ScanContext {
                     return Ok(rec);
                 }
             }
+        }
+    }
+
+    async fn observe_auto_tune(
+        &self,
+        ttfb: Option<Duration>,
+        status_code: Option<u16>,
+        is_transport_error: bool,
+        retry_after: Option<Duration>,
+        exclude_from_drift: bool,
+    ) {
+        let adjustment = {
+            let mut guard = self.inner.auto_tune.lock().await;
+            guard.as_mut().and_then(|at| {
+                at.observe(
+                    ttfb,
+                    status_code,
+                    is_transport_error,
+                    retry_after,
+                    exclude_from_drift,
+                )
+            })
+        };
+        if let Some(adj) = adjustment {
+            self.inner.concurrency_gate.set_limit(adj.new_concurrency);
+            if let Some(rps) = adj.effective_rps {
+                self.inner.rate_limiter.set_effective_rps(Some(rps)).await;
+            }
+            self.inner
+                .emit(EngineEvent::AutoTuneAdjusted {
+                    job_id: self.inner.job_id,
+                    old_concurrency: adj.old_concurrency,
+                    new_concurrency: adj.new_concurrency,
+                    effective_rps: adj.effective_rps,
+                    observed_rps: adj.observed_rps,
+                    p95_ttfb_ms: adj.p95_ttfb_ms,
+                    reason: adj.reason,
+                    ts: Utc::now(),
+                })
+                .await;
         }
     }
 
@@ -633,6 +703,21 @@ impl JobHandle {
     }
 
     pub async fn update_rate(&self, rate: RatePolicy) -> Result<(), EngineError> {
+        let new_conc = if let Some(at) = &rate.auto_tune {
+            if at.enabled {
+                let ctrl = AutoTuneController::new(at.clone());
+                let c = ctrl.current_concurrency();
+                *self.inner.auto_tune.lock().await = Some(ctrl);
+                c
+            } else {
+                *self.inner.auto_tune.lock().await = None;
+                rate.max_concurrency.max(1)
+            }
+        } else {
+            *self.inner.auto_tune.lock().await = None;
+            rate.max_concurrency.max(1)
+        };
+        self.inner.concurrency_gate.set_limit(new_conc);
         self.inner.rate_limiter.update_policy(rate).await;
         Ok(())
     }
@@ -759,6 +844,18 @@ pub async fn spawn_scan_job(
     let job_id = spec.job_id.unwrap_or_default();
     let (events_tx, _) = broadcast::channel(512);
 
+    let auto_tune_ctrl = spec
+        .rate
+        .auto_tune
+        .as_ref()
+        .filter(|a| a.enabled)
+        .cloned()
+        .map(AutoTuneController::new);
+    let init_conc = auto_tune_ctrl
+        .as_ref()
+        .map(|a| a.current_concurrency())
+        .unwrap_or_else(|| spec.rate.max_concurrency.max(1));
+
     let inner = Arc::new(JobControlInner {
         job_id,
         name: spec.name.clone(),
@@ -766,6 +863,8 @@ pub async fn spawn_scan_job(
         sink: sink.clone(),
         events_tx,
         rate_limiter: JobRateLimiter::new(spec.rate.clone()),
+        concurrency_gate: DynamicConcurrencyGate::new(init_conc),
+        auto_tune: Mutex::new(auto_tune_ctrl),
         rate_budgets,
         slots: SessionSlotManager::new(spec.session_slots.clone()),
         health: Mutex::new(HealthMonitor::new(spec.safety.clone())),
@@ -972,6 +1071,18 @@ pub async fn spawn_scan_program(
     )?;
     let job_id = config.job_id.unwrap_or_default();
     let (events_tx, _) = broadcast::channel(512);
+    let auto_tune_ctrl = config
+        .rate
+        .auto_tune
+        .as_ref()
+        .filter(|a| a.enabled)
+        .cloned()
+        .map(AutoTuneController::new);
+    let init_conc = auto_tune_ctrl
+        .as_ref()
+        .map(|a| a.current_concurrency())
+        .unwrap_or_else(|| config.rate.max_concurrency.max(1));
+
     let inner = Arc::new(JobControlInner {
         job_id,
         name: config.name,
@@ -979,6 +1090,8 @@ pub async fn spawn_scan_program(
         sink,
         events_tx,
         rate_limiter: JobRateLimiter::new(config.rate),
+        concurrency_gate: DynamicConcurrencyGate::new(init_conc),
+        auto_tune: Mutex::new(auto_tune_ctrl),
         rate_budgets,
         slots: SessionSlotManager::new(config.session_slots),
         health: Mutex::new(HealthMonitor::new(config.safety.clone())),
@@ -1045,25 +1158,24 @@ async fn run_concurrent_plans(
     ctx: &ScanContext,
     plans: Vec<(RequestPlan, Vec<AppliedPayload>)>,
 ) -> Result<(), EngineError> {
-    let max_conc = ctx.inner.rate_limiter.max_concurrency().await;
-    let sem = Arc::new(Semaphore::new(max_conc));
-    let mut handles = Vec::new();
+    let mut join_set = JoinSet::new();
 
     for (plan, applied) in plans {
+        // Continuously drain completed tasks so memory stays O(max_concurrency).
+        while join_set.try_join_next().is_some() {}
+
         ctx.checkpoint().await?;
-        let permit = sem.clone().acquire_owned().await.unwrap();
+        let permit = ctx.inner.concurrency_gate.acquire().await;
         let ctx_c = ctx.clone();
-        handles.push(tokio::spawn(async move {
+        join_set.spawn(async move {
             let _permit = permit;
             let _ = ctx_c
                 .send_with_payloads(plan, applied, &BTreeMap::new())
                 .await;
-        }));
+        });
     }
 
-    for h in handles {
-        let _ = h.await;
-    }
+    while join_set.join_next().await.is_some() {}
     Ok(())
 }
 

@@ -85,6 +85,7 @@ async fn daemon_auth_health_rpc_ws_luau_job_and_har_export() {
         auth_token: token.into(),
         allowed_origins: vec![],
         sqlite_path: None,
+        ..ServerConfig::default()
     })
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -273,6 +274,7 @@ async fn daemon_interactive_managed_session_enforces_scope_and_persists() {
         auth_token: token.into(),
         allowed_origins: vec![],
         sqlite_path: None,
+        ..ServerConfig::default()
     })
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -359,6 +361,7 @@ async fn daemon_ws_exact_job_filter_and_live_pause_resume_commands() {
         auth_token: token.into(),
         allowed_origins: vec![],
         sqlite_path: None,
+        ..ServerConfig::default()
     })
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -518,6 +521,7 @@ async fn daemon_ws_rpc_connect_send_burst_recv_and_close() {
         auth_token: token.into(),
         allowed_origins: vec![],
         sqlite_path: None,
+        ..ServerConfig::default()
     })
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

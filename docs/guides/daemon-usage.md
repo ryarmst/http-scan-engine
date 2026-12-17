@@ -9,6 +9,10 @@
 | `HTTP_ENGINE_BIND` | `127.0.0.1:7742` | Listen socket address (loopback recommended). |
 | `HTTP_ENGINE_TOKEN` | Random ULID printed at startup | Shared bearer token required on `/rpc` and `/ws`. |
 | `HTTP_ENGINE_DB` | In-memory SQLite | Path to persistent WAL-mode SQLite file. |
+| `HTTP_ENGINE_WORKER_THREADS` | CPU core count | Explicit Tokio OS worker thread count. |
+| `HTTP_ENGINE_MAX_IDLE_PER_HOST` | `64` | Max pooled idle HTTP/1.1 keep-alive connections per host key. |
+| `HTTP_ENGINE_MAX_H2_STREAMS` | `100` | Max concurrent streams per shared HTTP/2 connection. |
+| `HTTP_ENGINE_MAX_H3_STREAMS` | `100` | Max concurrent streams per shared HTTP/3 QUIC connection. |
 
 ```bash
 HTTP_ENGINE_BIND=127.0.0.1:7742 \

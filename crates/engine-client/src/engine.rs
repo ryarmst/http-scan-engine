@@ -73,6 +73,8 @@ pub struct HttpEngineBuilder {
     tls: Arc<dyn TlsConnector>,
     guardrail: ScopeGuardrail,
     max_idle_per_host: usize,
+    max_streams_per_h2_conn: usize,
+    max_streams_per_h3_conn: usize,
     idle_ttl: Duration,
     hooks: Vec<Arc<dyn EngineHook>>,
 }
@@ -88,7 +90,9 @@ impl HttpEngineBuilder {
         Self {
             tls: Arc::new(RustlsConnector::new()),
             guardrail: ScopeGuardrail::default(),
-            max_idle_per_host: 16,
+            max_idle_per_host: 64,
+            max_streams_per_h2_conn: 100,
+            max_streams_per_h3_conn: 100,
             idle_ttl: Duration::from_secs(60),
             hooks: Vec::new(),
         }
@@ -115,6 +119,16 @@ impl HttpEngineBuilder {
         self
     }
 
+    pub fn with_max_streams_per_h2_conn(mut self, max: usize) -> Self {
+        self.max_streams_per_h2_conn = max.max(1);
+        self
+    }
+
+    pub fn with_max_streams_per_h3_conn(mut self, max: usize) -> Self {
+        self.max_streams_per_h3_conn = max.max(1);
+        self
+    }
+
     pub fn with_idle_ttl(mut self, ttl: Duration) -> Self {
         self.idle_ttl = ttl;
         self
@@ -129,7 +143,12 @@ impl HttpEngineBuilder {
         Ok(DefaultHttpEngine {
             inner: Arc::new(EngineInner {
                 connector: TransportConnector::new(self.tls),
-                pool: ConnectionPool::new(self.max_idle_per_host, self.idle_ttl),
+                pool: ConnectionPool::new(
+                    self.max_idle_per_host,
+                    self.idle_ttl,
+                    self.max_streams_per_h2_conn,
+                    self.max_streams_per_h3_conn,
+                ),
                 rate_budgets: RateBudgetManager::new(),
                 payload_store: PayloadStore::new(),
                 guardrail: self.guardrail,
@@ -220,114 +239,82 @@ impl DefaultHttpEngine {
             effective_h3.as_ref(),
         );
 
-        // Try reusing a pooled idle keep-alive connection (H1, H2, or H3) first.
-        if let Some(pooled) = self.inner.pool.checkout(&pool_key).await {
-            match pooled.stream {
-                PooledStream::H1(mut h1) => {
-                    match h1
-                        .send_request(
-                            &materialized_req,
-                            &dial_target,
-                            &plan.options,
-                            true,
-                            ConnTimings::default(),
-                        )
-                        .await
-                    {
-                        Ok(out) => {
-                            let meta = pooled.meta.clone();
-                            if out.keep_alive {
-                                self.inner
-                                    .pool
-                                    .checkin(pool_key, PooledStream::H1(h1), pooled.meta)
-                                    .await;
-                            }
-                            return Ok(self
-                                .build_record(
-                                    plan,
-                                    out.sent_request,
-                                    out.response,
-                                    out.metrics,
-                                    meta,
-                                )
-                                .await);
-                        }
-                        Err(EngineError::ConnectionClosed(_)) => {}
-                        Err(e) => return Err(e),
+        // 1. Fast path: try reusing an already-open shared H3/H2 multiplexed connection or idle H1 socket.
+        if effective_proto == ProtocolPreference::Http3Only {
+            if let Some((h3, mut meta, _guard)) = self.inner.pool.acquire_h3(&pool_key).await {
+                match h3
+                    .send_request(
+                        &materialized_req,
+                        &dial_target,
+                        &plan.options,
+                        true,
+                        H3ConnTimings::default(),
+                    )
+                    .await
+                {
+                    Ok(out) => {
+                        meta.stream_id = Some(out.stream_id);
+                        return Ok(self
+                            .build_record(plan, out.sent_request, out.response, out.metrics, meta)
+                            .await);
                     }
+                    Err(EngineError::ConnectionClosed(_)) => {}
+                    Err(e) => return Err(e),
                 }
-                PooledStream::H2(mut h2) => {
-                    match h2
-                        .send_request(
-                            &materialized_req,
-                            &dial_target,
-                            &plan.options,
-                            true,
-                            H2ConnTimings::default(),
-                        )
-                        .await
-                    {
-                        Ok(out) => {
-                            let mut meta = pooled.meta.clone();
-                            meta.stream_id = Some(out.stream_id as u64);
-                            if h2.is_healthy() {
-                                self.inner
-                                    .pool
-                                    .checkin(pool_key, PooledStream::H2(h2), pooled.meta)
-                                    .await;
-                            }
-                            return Ok(self
-                                .build_record(
-                                    plan,
-                                    out.sent_request,
-                                    out.response,
-                                    out.metrics,
-                                    meta,
-                                )
-                                .await);
-                        }
-                        Err(EngineError::ConnectionClosed(_)) => {}
-                        Err(e) => return Err(e),
+            }
+        } else if effective_proto != ProtocolPreference::Http1Only {
+            if let Some((h2, mut meta)) = self.inner.pool.acquire_h2(&pool_key).await {
+                match h2
+                    .send_request(
+                        materialized_req.clone(),
+                        dial_target.clone(),
+                        plan.options.clone(),
+                        true,
+                        H2ConnTimings::default(),
+                    )
+                    .await
+                {
+                    Ok(out) => {
+                        meta.stream_id = Some(out.stream_id as u64);
+                        return Ok(self
+                            .build_record(plan, out.sent_request, out.response, out.metrics, meta)
+                            .await);
                     }
-                }
-                PooledStream::H3(h3) => {
-                    match h3
-                        .send_request(
-                            &materialized_req,
-                            &dial_target,
-                            &plan.options,
-                            true,
-                            H3ConnTimings::default(),
-                        )
-                        .await
-                    {
-                        Ok(out) => {
-                            let mut meta = pooled.meta.clone();
-                            meta.stream_id = Some(out.stream_id);
-                            if h3.is_healthy() {
-                                self.inner
-                                    .pool
-                                    .checkin(pool_key, PooledStream::H3(h3), pooled.meta)
-                                    .await;
-                            }
-                            return Ok(self
-                                .build_record(
-                                    plan,
-                                    out.sent_request,
-                                    out.response,
-                                    out.metrics,
-                                    meta,
-                                )
-                                .await);
-                        }
-                        Err(EngineError::ConnectionClosed(_)) => {}
-                        Err(e) => return Err(e),
-                    }
+                    Err(EngineError::ConnectionClosed(_)) => {}
+                    Err(e) => return Err(e),
                 }
             }
         }
 
-        // Dial fresh connection (QUIC/HTTP/3 or TCP/H1/H2).
+        if effective_proto != ProtocolPreference::Http3Only {
+            if let Some(pooled) = self.inner.pool.checkout_h1(&pool_key).await {
+                let PooledStream::H1(mut h1) = pooled.stream;
+                match h1
+                    .send_request(
+                        &materialized_req,
+                        &dial_target,
+                        &plan.options,
+                        true,
+                        ConnTimings::default(),
+                    )
+                    .await
+                {
+                    Ok(out) => {
+                        let meta = pooled.meta.clone();
+                        if out.keep_alive {
+                            self.inner.pool.checkin_h1(pool_key, h1, pooled.meta).await;
+                        }
+                        return Ok(self
+                            .build_record(plan, out.sent_request, out.response, out.metrics, meta)
+                            .await);
+                    }
+                    Err(EngineError::ConnectionClosed(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        // 2. Dial fresh connection (with single-flight coalescing for H2/H3 so cold bursts share 1 socket).
         let connect_opts = ConnectOptions {
             timeouts: plan.options.timeouts.clone(),
             tls_profile: effective_tls,
@@ -341,6 +328,25 @@ impl DefaultHttpEngine {
             if dial_target.scheme != Scheme::Https {
                 return Err(engine_h3::unsupported_error());
             }
+            let dial_lock = self.inner.pool.dial_lock(&pool_key).await;
+            let guard = dial_lock.lock().await;
+            if let Some((h3, mut meta, _sg)) = self.inner.pool.acquire_h3(&pool_key).await {
+                drop(guard);
+                let out = h3
+                    .send_request(
+                        &materialized_req,
+                        &dial_target,
+                        &plan.options,
+                        true,
+                        H3ConnTimings::default(),
+                    )
+                    .await?;
+                meta.stream_id = Some(out.stream_id);
+                return Ok(self
+                    .build_record(plan, out.sent_request, out.response, out.metrics, meta)
+                    .await);
+            }
+
             let (h3, h3_meta) = QuinnH3Connection::connect(&dial_target, &connect_opts).await?;
             let meta = ConnectionMetadata {
                 connection_id: ConnectionPool::new_connection_id(),
@@ -351,6 +357,13 @@ impl DefaultHttpEngine {
                 tls: Some(h3_meta.tls),
                 stream_id: None,
             };
+            let _sg = self
+                .inner
+                .pool
+                .register_h3(pool_key, h3.clone(), meta.clone())
+                .await;
+            drop(guard);
+
             let conn_timings = H3ConnTimings {
                 queue_wait: Duration::ZERO,
                 dns: h3_meta.dns_duration,
@@ -365,14 +378,8 @@ impl DefaultHttpEngine {
                     conn_timings,
                 )
                 .await?;
-            let mut rec_meta = meta.clone();
+            let mut rec_meta = meta;
             rec_meta.stream_id = Some(out.stream_id);
-            if h3.is_healthy() {
-                self.inner
-                    .pool
-                    .checkin(pool_key, PooledStream::H3(h3), meta)
-                    .await;
-            }
             return Ok(self
                 .build_record(
                     plan,
@@ -383,6 +390,37 @@ impl DefaultHttpEngine {
                 )
                 .await);
         }
+
+        let coalesce_h2 = matches!(
+            effective_proto,
+            ProtocolPreference::Http2Only | ProtocolPreference::Http2PriorKnowledge
+        ) || (effective_proto == ProtocolPreference::Auto
+            && dial_target.scheme == Scheme::Https);
+
+        let maybe_dial_guard = if coalesce_h2 {
+            let dl = self.inner.pool.dial_lock(&pool_key).await;
+            let g = dl.lock_owned().await;
+            if let Some((h2, mut meta)) = self.inner.pool.acquire_h2(&pool_key).await {
+                drop(g);
+                let out = h2
+                    .send_request(
+                        materialized_req,
+                        dial_target,
+                        plan.options.clone(),
+                        true,
+                        H2ConnTimings::default(),
+                    )
+                    .await?;
+                meta.stream_id = Some(out.stream_id as u64);
+                return Ok(self
+                    .build_record(plan, out.sent_request, out.response, out.metrics, meta)
+                    .await);
+            }
+            Some(g)
+        } else {
+            None
+        };
+
         let connected = self
             .inner
             .connector
@@ -402,30 +440,31 @@ impl DefaultHttpEngine {
         match connected.protocol {
             Protocol::Http2 => {
                 let h2_profile = effective_h2.unwrap_or_default();
-                let mut h2 = H2Connection::handshake(connected.stream, h2_profile).await?;
+                let h2 = H2Connection::handshake(connected.stream, h2_profile).await?;
+                let mux = h2.into_multiplexed();
+                self.inner
+                    .pool
+                    .register_h2(pool_key, mux.clone(), meta.clone())
+                    .await;
+                drop(maybe_dial_guard);
+
                 let conn_timings = H2ConnTimings {
                     queue_wait: Duration::ZERO,
                     dns: connected.dns_duration,
                     tcp_connect: Some(connected.tcp_connect_duration),
                     tls_handshake: connected.tls_handshake_duration,
                 };
-                let out = h2
+                let out = mux
                     .send_request(
-                        &materialized_req,
-                        &dial_target,
-                        &plan.options,
+                        materialized_req,
+                        dial_target,
+                        plan.options.clone(),
                         false,
                         conn_timings,
                     )
                     .await?;
-                let mut rec_meta = meta.clone();
+                let mut rec_meta = meta;
                 rec_meta.stream_id = Some(out.stream_id as u64);
-                if h2.is_healthy() {
-                    self.inner
-                        .pool
-                        .checkin(pool_key, PooledStream::H2(h2), meta)
-                        .await;
-                }
                 Ok(self
                     .build_record(
                         plan,
@@ -437,6 +476,7 @@ impl DefaultHttpEngine {
                     .await)
             }
             _ => {
+                drop(maybe_dial_guard);
                 let conn_timings = ConnTimings {
                     queue_wait: Duration::ZERO,
                     dns: connected.dns_duration,
@@ -454,10 +494,7 @@ impl DefaultHttpEngine {
                     )
                     .await?;
                 if out.keep_alive {
-                    self.inner
-                        .pool
-                        .checkin(pool_key, PooledStream::H1(h1), meta.clone())
-                        .await;
+                    self.inner.pool.checkin_h1(pool_key, h1, meta.clone()).await;
                 }
                 Ok(self
                     .build_record(plan, out.sent_request, out.response, out.metrics, meta)

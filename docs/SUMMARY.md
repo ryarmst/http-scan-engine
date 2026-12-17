@@ -10,6 +10,7 @@
 - [Browser Fingerprinting & TLS Impersonation](guides/fingerprinting-and-tls.md)
 - [Flows, SessionSlots & Sandboxed Luau Scripting](guides/flows-and-scripting.md)
 - [Safe-Scan Monitoring, Scope & Sinks](guides/safety-and-storage.md)
+- [Performance, Concurrency & Auto-Tuning](guides/performance-and-autotune.md)
 - [Control-Plane Daemon (JSON-RPC & WebSockets)](guides/daemon-usage.md)
 
 # Architecture & Reference Specifications

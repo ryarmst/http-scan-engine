@@ -515,6 +515,113 @@ pub struct ExecutionPolicy {
     pub default_derived_fields: Vec<DerivedField>,
 }
 
+/// Closed-loop adaptive concurrency & rate controller (AIMD + Vegas/BBR latency-knee & throughput plateau).
+/// Automatically ramps concurrency upward to maximize safe throughput and backs off smoothly on
+/// latency queueing knees, `429`/`503` rate limits, or transport errors.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutoTunePolicy {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Starting in-flight concurrency during baseline calibration.
+    #[serde(default = "default_at_init")]
+    pub initial_concurrency: usize,
+    /// Minimum in-flight concurrency floor during congestion backoff.
+    #[serde(default = "default_at_min")]
+    pub min_concurrency: usize,
+    /// Hard upper ceiling on in-flight concurrency.
+    #[serde(default = "default_at_max")]
+    pub max_concurrency: usize,
+    /// Optional hard RPS ceiling even while auto-tuning (`None` = concurrency-driven).
+    #[serde(default)]
+    pub max_rps: Option<f64>,
+    /// Number of clean responses used to calibrate minimum baseline TTFB.
+    #[serde(default = "default_at_calib")]
+    pub calibration_samples: usize,
+    /// Back off gently when window p95 TTFB exceeds `baseline_ttfb * latency_knee_multiplier`.
+    #[serde(default = "default_at_knee")]
+    pub latency_knee_multiplier: f64,
+    /// Minimum absolute TTFB increase (ms) above baseline required before triggering latency backoff
+    /// (prevents microsecond jitter on fast local networks from causing false slowdowns).
+    #[serde(default = "default_at_knee_min_ms")]
+    pub latency_knee_min_ms: u64,
+    /// Multiplicative concurrency growth during initial slow-start before the first knee/plateau.
+    #[serde(default = "default_at_slow_start")]
+    pub slow_start_multiplier: f64,
+    /// Additive concurrency increase per probe window in steady-state AIMD mode.
+    #[serde(default = "default_at_add_step")]
+    pub additive_step: usize,
+    /// Concurrency multiplier on proactive latency-knee detection (e.g. `0.85`).
+    #[serde(default = "default_at_lat_backoff")]
+    pub latency_backoff_factor: f64,
+    /// Concurrency/RPS multiplier on hard congestion (`429`, `503`, transport errors, e.g. `0.5`).
+    #[serde(default = "default_at_err_backoff")]
+    pub error_backoff_factor: f64,
+    /// Minimum interval between ramp/probe evaluations in milliseconds.
+    #[serde(default = "default_at_probe_ms")]
+    pub probe_interval_ms: u64,
+    /// Cool-down duration (ms) after a `429`/`503`/error backoff before probing upward again.
+    #[serde(default = "default_at_cooldown_ms")]
+    pub cooldown_after_limit_ms: u64,
+}
+
+fn default_at_init() -> usize {
+    4
+}
+fn default_at_min() -> usize {
+    1
+}
+fn default_at_max() -> usize {
+    128
+}
+fn default_at_calib() -> usize {
+    10
+}
+fn default_at_knee() -> f64 {
+    1.75
+}
+fn default_at_knee_min_ms() -> u64 {
+    25
+}
+fn default_at_slow_start() -> f64 {
+    1.5
+}
+fn default_at_add_step() -> usize {
+    2
+}
+fn default_at_lat_backoff() -> f64 {
+    0.85
+}
+fn default_at_err_backoff() -> f64 {
+    0.5
+}
+fn default_at_probe_ms() -> u64 {
+    500
+}
+fn default_at_cooldown_ms() -> u64 {
+    3000
+}
+
+impl Default for AutoTunePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            initial_concurrency: default_at_init(),
+            min_concurrency: default_at_min(),
+            max_concurrency: default_at_max(),
+            max_rps: None,
+            calibration_samples: default_at_calib(),
+            latency_knee_multiplier: default_at_knee(),
+            latency_knee_min_ms: default_at_knee_min_ms(),
+            slow_start_multiplier: default_at_slow_start(),
+            additive_step: default_at_add_step(),
+            latency_backoff_factor: default_at_lat_backoff(),
+            error_backoff_factor: default_at_err_backoff(),
+            probe_interval_ms: default_at_probe_ms(),
+            cooldown_after_limit_ms: default_at_cooldown_ms(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RatePolicy {
     /// Requests per second ceiling (`None` = unlimited).
@@ -522,6 +629,9 @@ pub struct RatePolicy {
     pub max_concurrency: usize,
     #[serde(default)]
     pub jitter: Duration,
+    /// Optional closed-loop auto-tuning controller to automatically find maximum safe throughput.
+    #[serde(default)]
+    pub auto_tune: Option<AutoTunePolicy>,
 }
 
 impl Default for RatePolicy {
@@ -530,6 +640,7 @@ impl Default for RatePolicy {
             requests_per_second: None,
             max_concurrency: 16,
             jitter: Duration::ZERO,
+            auto_tune: None,
         }
     }
 }
@@ -542,8 +653,31 @@ impl RatePolicy {
         }
     }
 
+    pub fn auto_tuned(max_concurrency: usize) -> Self {
+        let mut at = AutoTunePolicy::default();
+        at.max_concurrency = max_concurrency.max(1);
+        at.initial_concurrency = at.initial_concurrency.min(at.max_concurrency);
+        Self {
+            requests_per_second: None,
+            max_concurrency: at.initial_concurrency,
+            jitter: Duration::ZERO,
+            auto_tune: Some(at),
+        }
+    }
+
     pub fn with_max_concurrency(mut self, max: usize) -> Self {
         self.max_concurrency = max.max(1);
+        self
+    }
+
+    pub fn with_jitter(mut self, jitter: Duration) -> Self {
+        self.jitter = jitter;
+        self
+    }
+
+    pub fn with_auto_tune(mut self, policy: AutoTunePolicy) -> Self {
+        self.max_concurrency = policy.initial_concurrency.max(1);
+        self.auto_tune = Some(policy);
         self
     }
 }
@@ -722,6 +856,10 @@ pub struct HealthSnapshot {
     pub window_5xx_rate: f32,
     pub window_429_count: usize,
     pub effective_rps: Option<f64>,
+    #[serde(default)]
+    pub current_concurrency: Option<usize>,
+    #[serde(default)]
+    pub observed_rps: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -787,6 +925,16 @@ pub enum EngineEvent {
     },
     Telemetry {
         snapshot: JobSnapshot,
+        ts: DateTime<Utc>,
+    },
+    AutoTuneAdjusted {
+        job_id: JobId,
+        old_concurrency: usize,
+        new_concurrency: usize,
+        effective_rps: Option<f64>,
+        observed_rps: f64,
+        p95_ttfb_ms: Option<f64>,
+        reason: String,
         ts: DateTime<Utc>,
     },
 }

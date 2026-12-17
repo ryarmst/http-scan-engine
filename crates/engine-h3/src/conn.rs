@@ -13,7 +13,7 @@ use engine_core::{
     ParseAnomaly, Protocol, RawFramePayload, RawHeader, RequestOptions, SentRequest, Target,
     TimingReport, TlsMetadata, TlsProfile, WireRequest, WireResponse,
 };
-use engine_transport::{build_rustls_client_config, mono_now_ns};
+use engine_transport::{cached_rustls_client_config, mono_now_ns, resolve_host_cached};
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls::pki_types::CertificateDer;
 use sha2::{Digest, Sha256};
@@ -454,7 +454,7 @@ fn build_quinn_client_config(
     if effective_profile.alpn_protocols.is_none() {
         effective_profile.alpn_protocols = Some(vec![b"h3".to_vec()]);
     }
-    let rustls_cfg = build_rustls_client_config(&[b"h3".to_vec()], &effective_profile)?;
+    let rustls_cfg = cached_rustls_client_config(&[b"h3".to_vec()], &effective_profile)?;
     let quic_crypto = QuicClientConfig::try_from(rustls_cfg)
         .map_err(|e| EngineError::Tls(format!("QUIC TLS config error: {e}")))?;
 
@@ -477,19 +477,12 @@ async fn resolve_udp_target(
     if let Some(addr) = target.resolve_override {
         return Ok((addr, None));
     }
-    let start = Instant::now();
-    let host_port = format!("{}:{}", target.host, target.port);
-    let mut addrs = tokio::time::timeout(timeout, tokio::net::lookup_host(host_port))
-        .await
-        .map_err(|_| EngineError::Timeout {
-            stage: "dns",
-            detail: format!("DNS resolution timed out for '{}'", target.host),
-        })?
-        .map_err(|e| EngineError::Transport(format!("DNS resolution failed for '{}': {e}", target.host)))?;
+    let (addrs, dur) = resolve_host_cached(&target.host, target.port, timeout).await?;
     let addr = addrs
+        .into_iter()
         .next()
         .ok_or_else(|| EngineError::Transport(format!("no addresses resolved for '{}'", target.host)))?;
-    Ok((addr, Some(start.elapsed())))
+    Ok((addr, dur))
 }
 
 fn extract_peer_cert_hashes(conn: &quinn::Connection) -> Vec<String> {

@@ -1,9 +1,75 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use engine_core::{EngineError, SocketOptions, Target, TimeoutConfig};
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use tokio::net::{lookup_host, TcpStream};
+
+const DEFAULT_DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+
+struct CachedDnsEntry {
+    addrs: Vec<SocketAddr>,
+    expires_at: Instant,
+}
+
+fn dns_cache() -> &'static RwLock<HashMap<(String, u16), CachedDnsEntry>> {
+    static CACHE: OnceLock<RwLock<HashMap<(String, u16), CachedDnsEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Resolve `(host, port)` with a lightweight 30-second TTL cache (bypassed for IP literals).
+pub async fn resolve_host_cached(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<(Vec<SocketAddr>, Option<Duration>), EngineError> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok((vec![SocketAddr::new(ip, port)], None));
+    }
+
+    let key = (host.to_ascii_lowercase(), port);
+    let now = Instant::now();
+    if let Ok(guard) = dns_cache().read() {
+        if let Some(entry) = guard.get(&key) {
+            if entry.expires_at > now && !entry.addrs.is_empty() {
+                return Ok((entry.addrs.clone(), None));
+            }
+        }
+    }
+
+    let dns_start = Instant::now();
+    let resolved = tokio::time::timeout(timeout, lookup_host((host, port)))
+        .await
+        .map_err(|_| EngineError::Timeout {
+            stage: "dns",
+            detail: format!("DNS lookup timed out for {host}:{port}"),
+        })?
+        .map_err(|e| EngineError::Transport(format!("DNS lookup failed for {host}:{port}: {e}")))?;
+    let addrs: Vec<SocketAddr> = resolved.collect();
+    if addrs.is_empty() {
+        return Err(EngineError::Transport(format!(
+            "DNS lookup returned no addresses for {host}:{port}"
+        )));
+    }
+    let dur = dns_start.elapsed();
+
+    if let Ok(mut guard) = dns_cache().write() {
+        if guard.len() >= 1024 {
+            guard.retain(|_, v| v.expires_at > now);
+        }
+        guard.insert(
+            key,
+            CachedDnsEntry {
+                addrs: addrs.clone(),
+                expires_at: Instant::now() + DEFAULT_DNS_CACHE_TTL,
+            },
+        );
+    }
+
+    Ok((addrs, Some(dur)))
+}
 
 pub struct TcpConnectOutput {
     pub stream: TcpStream,
@@ -38,25 +104,7 @@ pub async fn connect_tcp_host_port(
     socket_opts: &SocketOptions,
     timeouts: &TimeoutConfig,
 ) -> Result<TcpConnectOutput, EngineError> {
-    let (addrs, dns_duration) = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        (vec![SocketAddr::new(ip, port)], None)
-    } else {
-        let dns_start = Instant::now();
-        let resolved = tokio::time::timeout(timeouts.connect, lookup_host((host, port)))
-            .await
-            .map_err(|_| EngineError::Timeout {
-                stage: "dns",
-                detail: format!("DNS lookup timed out for {host}:{port}"),
-            })?
-            .map_err(|e| EngineError::Transport(format!("DNS lookup failed for {host}:{port}: {e}")))?;
-        let addrs: Vec<SocketAddr> = resolved.collect();
-        if addrs.is_empty() {
-            return Err(EngineError::Transport(format!(
-                "DNS lookup returned no addresses for {host}:{port}"
-            )));
-        }
-        (addrs, Some(dns_start.elapsed()))
-    };
+    let (addrs, dns_duration) = resolve_host_cached(host, port, timeouts.connect).await?;
 
     let mut last_err = None;
     for addr in addrs {

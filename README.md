@@ -20,8 +20,9 @@ A low-level, high-precision **HTTP/1.1, HTTP/2, HTTP/3 (QUIC), and WebSocket exe
 - **Stateful Scanning, Flows & Sandboxed Scripting**
   - Chained `InsertionPoint` locators (HTTP, Query, Cookie, JSON Pointer, XML path, GraphQL variable/inline arg, Base64/URL/JWT decode layers) and post-insertion `DerivedField` pipelines (HMAC-SHA256, PKCE S256, SHA-256, UUID/ULID, timestamps).
   - Declarative `FlowSpec`s, named multi-actor `SessionSlot`s with single-flight `verify_session`, native Rust `ScanProgram`s, and sandboxed **Luau (`engine-script`)** scripts with memory/CPU caps.
-- **Safe-Scan Guardrails & Pluggable Sinks**
-  - Hard `ScopeGuardrail` (allowlist, excludes, `SafetyClass` ceiling), per-endpoint latency-drift `HealthMonitor` & circuit breaker, keyed `RateBudgetManager`, and WAL-mode `SqliteSink`, WASMS-canonical `HarSink`, `JsonlSink`, `ChannelSink`, and `FanoutSink`.
+- **Safe-Scan Guardrails, Performance & Pluggable Sinks**
+  - Concurrent HTTP/2 & HTTP/3 pool multiplexing with cold dial coalescing, cached TLS `ClientConfig` & TTL DNS, dynamically resizable concurrency gates, and closed-loop **`AutoTunePolicy`** (AIMD + latency-knee backoff) to find maximum safe throughput automatically.
+  - Hard `ScopeGuardrail` (allowlist, excludes, `SafetyClass` ceiling), per-endpoint latency-drift `HealthMonitor` & circuit breaker, keyed `RateBudgetManager`, and batched WAL-mode `SqliteSink`, WASMS-canonical `HarSink`, `JsonlSink`, `ChannelSink`, and `FanoutSink`.
 - **Real-Time Control Plane (`engine-server`)**
   - Loopback-bound HTTP/JSON-RPC 2.0 (`POST /rpc`) + bidirectional WebSocket (`GET /ws`) for live telemetry, interactive HTTP/WebSocket sessions, hot rate updates, and pause/resume control.
 
@@ -151,5 +152,6 @@ The full user guide and Rustdoc API reference are published automatically to Git
   - [Browser Fingerprinting & TLS Impersonation](docs/guides/fingerprinting-and-tls.md)
   - [Flows, SessionSlots & Sandboxed Luau Scripting](docs/guides/flows-and-scripting.md)
   - [Safe-Scan Monitoring, Scope & Sinks](docs/guides/safety-and-storage.md)
+  - [Performance, Concurrency & Auto-Tuning](docs/guides/performance-and-autotune.md)
   - [Control-Plane Daemon Usage](docs/guides/daemon-usage.md)
 - **Design Specifications:** [Architecture](docs/architecture.md) · [Rust API](docs/rust-api.md) · [Workflows & Scripting](docs/workflows-and-scripting.md) · [Control Plane API](docs/control-plane-api.md) · [Safety & Metrics](docs/safety-and-metrics.md) · [Roadmap](docs/roadmap.md)

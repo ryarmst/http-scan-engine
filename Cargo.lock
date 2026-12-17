@@ -416,6 +416,7 @@ dependencies = [
  "hex",
  "hmac",
  "quinn",
+ "rand 0.8.8",
  "rcgen",
  "regex",
  "rusqlite",

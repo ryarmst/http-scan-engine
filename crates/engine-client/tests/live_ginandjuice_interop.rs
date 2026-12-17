@@ -359,6 +359,7 @@ async fn ginandjuice_flow_catalog_to_product_scope_and_sinks() {
             requests_per_second: Some(2.0),
             max_concurrency: 1,
             jitter: Duration::ZERO,
+            auto_tune: None,
         },
         safety: SafetyPolicy::default(),
         triggers: Vec::new(),

@@ -7,7 +7,8 @@ pub mod hpack;
 pub mod huffman;
 
 pub use conn::{
-    build_h2_header_fields, H2ConnTimings, H2Connection, H2ExchangeOutput, StagedH2Stream,
+    build_h2_header_fields, H2ConnTimings, H2Connection, H2ExchangeOutput, H2MultiplexClient,
+    StagedH2Stream,
 };
 pub use frame::{
     decode_settings_entries, encode_goaway, encode_ping, encode_raw_frame, encode_rst_stream,

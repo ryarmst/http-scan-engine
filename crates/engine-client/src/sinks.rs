@@ -432,10 +432,37 @@ pub struct ExchangeSummaryRow {
     pub error_kind: Option<String>,
 }
 
-/// High-throughput WAL-mode SQLite sink supporting indexed metric queries,
-/// full record retrieval, and job restart checkpoints.
+enum DbWriteCmd {
+    Insert(Arc<ExchangeRecord>),
+    Flush(std::sync::mpsc::SyncSender<Result<(), String>>),
+}
+
+const SQLITE_INSERT_SQL: &str = r#"
+INSERT OR REPLACE INTO exchanges (
+    exchange_id, job_id, batch_id, sequence, session_slot,
+    interaction_id, base_observation_id, state_id, parameter_name,
+    test_case_id, payload_set_id, payload_index, is_baseline,
+    status_code, protocol, ttfb_us, total_us,
+    response_header_bytes, response_body_bytes, response_line_count, response_word_count,
+    body_sha256, body_simhash, header_names_hash, structure_hash,
+    anomaly_count, trigger_hits_json, error_kind, record_json
+) VALUES (
+    ?1, ?2, ?3, ?4, ?5,
+    ?6, ?7, ?8, ?9,
+    ?10, ?11, ?12, ?13,
+    ?14, ?15, ?16, ?17,
+    ?18, ?19, ?20, ?21,
+    ?22, ?23, ?24, ?25,
+    ?26, ?27, ?28, ?29
+)
+"#;
+
+/// High-throughput WAL-mode SQLite sink backed by a dedicated batched writer thread
+/// (`BEGIN IMMEDIATE` ... up to 256 cached-prepared inserts ... `COMMIT`) so Tokio workers
+/// never block on disk I/O while queries stay strictly consistent via flush barriers.
 pub struct SqliteSink {
-    conn: StdMutex<Connection>,
+    conn: Arc<StdMutex<Connection>>,
+    tx: std::sync::mpsc::SyncSender<DbWriteCmd>,
 }
 
 impl SqliteSink {
@@ -456,6 +483,8 @@ impl SqliteSink {
             r#"
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -16000;
 
             CREATE TABLE IF NOT EXISTS exchanges (
                 exchange_id TEXT PRIMARY KEY,
@@ -505,9 +534,82 @@ impl SqliteSink {
             "#,
         )
         .map_err(|e| EngineError::Transport(format!("SQLite schema init failed: {e}")))?;
+
+        let shared_conn = Arc::new(StdMutex::new(conn));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<DbWriteCmd>(8192);
+        let writer_conn = shared_conn.clone();
+
+        std::thread::Builder::new()
+            .name("http-engine-sqlite-writer".into())
+            .spawn(move || {
+                let mut batch: Vec<Arc<ExchangeRecord>> = Vec::with_capacity(256);
+                let mut flush_waiters: Vec<std::sync::mpsc::SyncSender<Result<(), String>>> =
+                    Vec::new();
+
+                while let Ok(first) = rx.recv() {
+                    match first {
+                        DbWriteCmd::Insert(rec) => batch.push(rec),
+                        DbWriteCmd::Flush(done) => flush_waiters.push(done),
+                    }
+
+                    // Drain all immediately queued commands up to batch size 256.
+                    while batch.len() < 256 {
+                        match rx.try_recv() {
+                            Ok(DbWriteCmd::Insert(rec)) => batch.push(rec),
+                            Ok(DbWriteCmd::Flush(done)) => {
+                                flush_waiters.push(done);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+
+                    let write_res = if !batch.is_empty() {
+                        commit_sqlite_batch(&writer_conn, &batch)
+                    } else {
+                        Ok(())
+                    };
+                    batch.clear();
+
+                    for waiter in flush_waiters.drain(..) {
+                        let _ = waiter.send(write_res.clone());
+                    }
+                }
+            })
+            .map_err(|e| EngineError::Transport(format!("SQLite writer thread spawn failed: {e}")))?;
+
         Ok(Self {
-            conn: StdMutex::new(conn),
+            conn: shared_conn,
+            tx,
         })
+    }
+
+    /// Block until the background batched writer has committed all previously queued inserts.
+    pub fn flush_sync(&self) -> Result<(), EngineError> {
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(DbWriteCmd::Flush(done_tx))
+            .map_err(|_| EngineError::Transport("SQLite writer thread closed".into()))?;
+        done_rx
+            .recv()
+            .map_err(|_| EngineError::Transport("SQLite flush barrier dropped".into()))?
+            .map_err(EngineError::Transport)
+    }
+
+    /// Async flush barrier awaiting commit of all queued inserts without blocking a Tokio thread.
+    pub async fn flush_async(&self) -> Result<(), EngineError> {
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            tx.send(DbWriteCmd::Flush(done_tx))
+                .map_err(|_| "SQLite writer thread closed".to_string())?;
+            done_rx
+                .recv()
+                .map_err(|_| "SQLite flush barrier dropped".to_string())?
+        })
+        .await
+        .map_err(|e| EngineError::Transport(format!("SQLite flush task failed: {e}")))?
+        .map_err(EngineError::Transport)
     }
 
     pub fn save_checkpoint(
@@ -565,6 +667,7 @@ impl SqliteSink {
         &self,
         filter: &ExchangeQueryFilter,
     ) -> Result<Vec<ExchangeSummaryRow>, EngineError> {
+        self.flush_sync()?;
         let conn = self.conn.lock().unwrap();
         let mut sql = String::from(
             "SELECT exchange_id, job_id, sequence, session_slot, interaction_id, state_id,
@@ -643,6 +746,7 @@ impl SqliteSink {
     }
 
     pub fn get_exchange(&self, exchange_id: &str) -> Result<Option<ExchangeRecord>, EngineError> {
+        self.flush_sync()?;
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare("SELECT record_json FROM exchanges WHERE exchange_id = ?1")
@@ -663,6 +767,7 @@ impl SqliteSink {
     }
 
     pub fn count_for_job(&self, job_id: &str) -> Result<u64, EngineError> {
+        self.flush_sync()?;
         let conn = self.conn.lock().unwrap();
         let count: i64 = conn
             .query_row(
@@ -675,36 +780,29 @@ impl SqliteSink {
     }
 }
 
-#[async_trait]
-impl ExchangeSink for SqliteSink {
-    async fn on_exchange(&self, record: Arc<ExchangeRecord>) -> Result<(), EngineError> {
-        let record_json = serde_json::to_string(&*record)
-            .map_err(|e| EngineError::Serialization(e.to_string()))?;
-        let trigger_hits_json = serde_json::to_string(&record.trigger_hits)
-            .map_err(|e| EngineError::Serialization(e.to_string()))?;
+fn commit_sqlite_batch(
+    conn_mutex: &StdMutex<Connection>,
+    batch: &[Arc<ExchangeRecord>],
+) -> Result<(), String> {
+    // Serialize JSON outside the SQLite lock to minimize lock hold time.
+    let mut serialized = Vec::with_capacity(batch.len());
+    for record in batch {
+        let record_json = serde_json::to_string(&**record).map_err(|e| e.to_string())?;
+        let trigger_hits_json =
+            serde_json::to_string(&record.trigger_hits).map_err(|e| e.to_string())?;
+        serialized.push((record, record_json, trigger_hits_json));
+    }
 
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            r#"
-            INSERT OR REPLACE INTO exchanges (
-                exchange_id, job_id, batch_id, sequence, session_slot,
-                interaction_id, base_observation_id, state_id, parameter_name,
-                test_case_id, payload_set_id, payload_index, is_baseline,
-                status_code, protocol, ttfb_us, total_us,
-                response_header_bytes, response_body_bytes, response_line_count, response_word_count,
-                body_sha256, body_simhash, header_names_hash, structure_hash,
-                anomaly_count, trigger_hits_json, error_kind, record_json
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5,
-                ?6, ?7, ?8, ?9,
-                ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21,
-                ?22, ?23, ?24, ?25,
-                ?26, ?27, ?28, ?29
-            )
-            "#,
-            params![
+    let conn = conn_mutex.lock().unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("SQLite BEGIN failed: {e}"))?;
+
+    let insert_res = (|| -> Result<(), String> {
+        let mut stmt = conn
+            .prepare_cached(SQLITE_INSERT_SQL)
+            .map_err(|e| format!("SQLite prepare_cached failed: {e}"))?;
+        for (record, record_json, trigger_hits_json) in &serialized {
+            stmt.execute(params![
                 record.exchange_id.prefixed(),
                 record.job_id.map(|j| j.prefixed()),
                 record.batch_id.map(|b| b.prefixed()),
@@ -717,7 +815,11 @@ impl ExchangeSink for SqliteSink {
                 record.attribution.test_case_id.as_deref(),
                 record.attribution.payload_set_id.as_deref(),
                 record.attribution.payload_index.map(|i| i as i64),
-                if record.attribution.is_baseline { 1i64 } else { 0i64 },
+                if record.attribution.is_baseline {
+                    1i64
+                } else {
+                    0i64
+                },
                 record.metrics.status_code.map(|c| c as i64),
                 record.metrics.protocol.as_str(),
                 record.metrics.timings.ttfb.map(|d| d.as_micros() as i64),
@@ -734,10 +836,43 @@ impl ExchangeSink for SqliteSink {
                 trigger_hits_json,
                 record.error.as_ref().map(|e| e.kind.as_str()),
                 record_json,
-            ],
-        )
-        .map_err(|e| EngineError::Transport(format!("SQLite insert failed: {e}")))?;
+            ])
+            .map_err(|e| format!("SQLite batch insert failed: {e}"))?;
+        }
         Ok(())
+    })();
+
+    match insert_res {
+        Ok(()) => conn
+            .execute_batch("COMMIT;")
+            .map_err(|e| format!("SQLite COMMIT failed: {e}")),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+#[async_trait]
+impl ExchangeSink for SqliteSink {
+    async fn on_exchange(&self, record: Arc<ExchangeRecord>) -> Result<(), EngineError> {
+        match self.tx.try_send(DbWriteCmd::Insert(record)) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Full(cmd)) => {
+                let tx = self.tx.clone();
+                tokio::task::spawn_blocking(move || tx.send(cmd))
+                    .await
+                    .map_err(|e| EngineError::Transport(format!("SQLite enqueue task failed: {e}")))?
+                    .map_err(|_| EngineError::Transport("SQLite writer thread closed".into()))
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                Err(EngineError::Transport("SQLite writer thread closed".into()))
+            }
+        }
+    }
+
+    async fn flush(&self) -> Result<(), EngineError> {
+        self.flush_async().await
     }
 }
 

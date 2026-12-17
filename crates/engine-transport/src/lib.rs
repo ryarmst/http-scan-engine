@@ -21,9 +21,10 @@ use engine_core::{
 pub use boring_tls::BoringTlsConnector;
 pub use clock::mono_now_ns;
 pub use stream::{ExchangeIoMetrics, InstrumentedStream, TransportStream, UpgradedStream};
+pub use tcp::resolve_host_cached;
 pub use tls::{
-    build_rustls_client_config, parse_client_hello, ParsedClientHello, RustlsConnector,
-    TlsConnector,
+    build_rustls_client_config, cached_rustls_client_config, parse_client_hello, ParsedClientHello,
+    RustlsConnector, TlsConnector,
 };
 
 pub struct ConnectedTransport {

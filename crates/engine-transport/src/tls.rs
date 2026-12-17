@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -43,25 +44,100 @@ impl RustlsConnector {
     }
 }
 
+/// Cached default Mozilla/WebPKI root CA store so we never clone ~140 root CAs per TLS dial.
+fn default_root_cert_store() -> &'static Arc<RootCertStore> {
+    static DEFAULT_ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+    DEFAULT_ROOTS.get_or_init(|| {
+        Arc::new(RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        ))
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TlsConfigCacheKey {
+    danger_accept_invalid_certs: bool,
+    extra_roots_hash: [u8; 32],
+    client_cert_hash: Option<[u8; 32]>,
+    alpn: Vec<Vec<u8>>,
+    impersonate_preset: Option<String>,
+    fingerprint: Option<TlsFingerprintSpec>,
+}
+
+fn hash_slices(slices: &[Vec<u8>]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for s in slices {
+        h.update((s.len() as u64).to_be_bytes());
+        h.update(s);
+    }
+    h.finalize().into()
+}
+
+fn tls_config_cache() -> &'static RwLock<HashMap<TlsConfigCacheKey, Arc<ClientConfig>>> {
+    static CACHE: OnceLock<RwLock<HashMap<TlsConfigCacheKey, Arc<ClientConfig>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Build (or return a cached) `Arc<rustls::ClientConfig>` for `(profile, alpn)`.
+/// Caching avoids rebuilding `RootCertStore` on every dial and preserves TLS 1.3 session tickets.
+pub fn cached_rustls_client_config(
+    alpn: &[Vec<u8>],
+    profile: &TlsProfile,
+) -> Result<Arc<ClientConfig>, EngineError> {
+    let effective_alpn = profile.alpn_protocols.as_deref().unwrap_or(alpn).to_vec();
+    let key = TlsConfigCacheKey {
+        danger_accept_invalid_certs: profile.danger_accept_invalid_certs,
+        extra_roots_hash: hash_slices(&profile.extra_root_certs_pem),
+        client_cert_hash: profile.client_cert.as_ref().map(|cc| {
+            let mut h = Sha256::new();
+            h.update(&cc.cert_chain_pem);
+            h.update(&cc.private_key_pem);
+            h.finalize().into()
+        }),
+        alpn: effective_alpn,
+        impersonate_preset: profile.impersonate_preset.clone(),
+        fingerprint: profile.fingerprint.clone(),
+    };
+
+    if let Ok(guard) = tls_config_cache().read() {
+        if let Some(cfg) = guard.get(&key) {
+            return Ok(cfg.clone());
+        }
+    }
+
+    let cfg = Arc::new(build_rustls_client_config(alpn, profile)?);
+    if let Ok(mut guard) = tls_config_cache().write() {
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(key, cfg.clone());
+    }
+    Ok(cfg)
+}
+
 /// Build a `rustls::ClientConfig` from `TlsProfile` and ALPN protocols.
 /// Shared by both `RustlsConnector` (TCP/TLS) and `engine-h3` (QUIC/HTTP/3).
 pub fn build_rustls_client_config(
     alpn: &[Vec<u8>],
     profile: &TlsProfile,
 ) -> Result<ClientConfig, EngineError> {
-    let mut root_store = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-    for pem in &profile.extra_root_certs_pem {
-        let mut cursor = Cursor::new(pem);
-        let certs = rustls_pemfile::certs(&mut cursor)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| EngineError::Tls(format!("invalid extra root cert PEM: {e}")))?;
-        for cert in certs {
-            root_store
-                .add(cert)
-                .map_err(|e| EngineError::Tls(format!("failed adding root cert: {e}")))?;
+    let root_store: Arc<RootCertStore> = if profile.extra_root_certs_pem.is_empty() {
+        default_root_cert_store().clone()
+    } else {
+        let mut store = (**default_root_cert_store()).clone();
+        for pem in &profile.extra_root_certs_pem {
+            let mut cursor = Cursor::new(pem);
+            let certs = rustls_pemfile::certs(&mut cursor)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| EngineError::Tls(format!("invalid extra root cert PEM: {e}")))?;
+            for cert in certs {
+                store
+                    .add(cert)
+                    .map_err(|e| EngineError::Tls(format!("failed adding root cert: {e}")))?;
+            }
         }
-    }
+        Arc::new(store)
+    };
 
     let fp = profile.effective_fingerprint();
     let provider = Arc::new(build_crypto_provider(fp.as_ref()));
@@ -215,8 +291,8 @@ impl TlsConnector for RustlsConnector {
         profile: &TlsProfile,
         timeout: Duration,
     ) -> Result<(TransportStream, TlsMetadata, Duration), EngineError> {
-        let config = build_rustls_client_config(alpn, profile)?;
-        let connector = TokioRustlsConnector::from(Arc::new(config));
+        let config = cached_rustls_client_config(alpn, profile)?;
+        let connector = TokioRustlsConnector::from(config);
         let server_name = ServerName::try_from(sni.to_string())
             .map_err(|e| EngineError::Tls(format!("invalid SNI '{sni}': {e}")))?;
 
