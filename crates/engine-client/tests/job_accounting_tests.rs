@@ -387,3 +387,39 @@ async fn programs_that_fail_or_panic_end_as_failed() {
         assert!(handle.wait().await.is_err());
     }
 }
+
+#[tokio::test]
+async fn results_name_their_payload_and_test_and_can_be_filtered_by_them() {
+    let target = spawn_target().await;
+    let point = InsertionPoint::simple("q", LocatorStep::QueryParam { name: "q".into(), occurrence: None });
+    let mut base = get(&target, "/ok?q=1");
+    base.attribution.test_case_id = Some("test-a".into());
+    let mut spec = job(WorkloadSpec::Templated {
+        base,
+        insertion_points: vec![point],
+        payload_set_refs: vec!["words".into()],
+        attack_mode: CombinatorMode::Sniper,
+        baseline: None,
+    });
+    let items = vec!["x".into(), "crash".into(), "z".into()];
+    spec.payload_sets.insert("words".into(), PayloadSource::Inline { sha256: None, items });
+    let engine = HttpEngineBuilder::new().build().unwrap();
+    let sqlite = Arc::new(SqliteSink::open_in_memory().unwrap());
+    ended(&engine.start_job(spec, sqlite.clone()).await.unwrap()).await;
+
+    let find = |filter| sqlite.query_summaries(&filter).unwrap();
+    let mut rows = find(ExchangeQueryFilter { test_case_id: Some("test-a".into()), ..Default::default() });
+    rows.sort_by_key(|r| r.payload_index);
+    let got: Vec<_> = rows
+        .iter()
+        .map(|r| (r.payload_index, r.payload_set_id.as_deref(), r.error_kind.is_some()))
+        .collect();
+    let words = Some("words");
+    assert_eq!(got, [(Some(0), words, false), (Some(1), words, true), (Some(2), words, false)]);
+    assert_eq!(rows[0].header_names_hash, rows[2].header_names_hash);
+
+    let named = |name: &str| ExchangeQueryFilter { parameter_name: Some(name.into()), ..Default::default() };
+    assert_eq!((find(named("q")).len(), find(named("other")).len()), (3, 0));
+    let filter = ExchangeQueryFilter { structure_hash: Some("0x0".into()), ..Default::default() };
+    assert_eq!(find(filter).len(), 0);
+}

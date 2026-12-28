@@ -408,6 +408,9 @@ pub struct ExchangeQueryFilter {
     pub has_error: Option<bool>,
     /// Such as `timeout` or `scope_blocked`.
     pub error_kind: Option<String>,
+    pub test_case_id: Option<String>,
+    pub parameter_name: Option<String>,
+    pub structure_hash: Option<String>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
 }
@@ -421,6 +424,10 @@ pub struct ExchangeSummaryRow {
     pub interaction_id: Option<String>,
     pub state_id: Option<String>,
     pub parameter_name: Option<String>,
+    pub test_case_id: Option<String>,
+    pub payload_set_id: Option<String>,
+    /// Position of the payload in its set.
+    pub payload_index: Option<u64>,
     pub is_baseline: bool,
     pub status_code: Option<u16>,
     pub protocol: String,
@@ -431,6 +438,10 @@ pub struct ExchangeSummaryRow {
     pub response_word_count: u64,
     pub body_sha256: String,
     pub body_simhash: String,
+    /// The same for responses that have the same header names.
+    pub header_names_hash: String,
+    /// The same for JSON and HTML bodies that differ only in their values.
+    pub structure_hash: Option<String>,
     pub anomaly_count: u16,
     pub trigger_hits_json: String,
     pub error_kind: Option<String>,
@@ -529,6 +540,9 @@ impl SqliteSink {
             CREATE INDEX IF NOT EXISTS idx_exchanges_status ON exchanges(job_id, status_code);
             CREATE INDEX IF NOT EXISTS idx_exchanges_sha ON exchanges(job_id, body_sha256);
             CREATE INDEX IF NOT EXISTS idx_exchanges_attr ON exchanges(job_id, interaction_id, state_id);
+            CREATE INDEX IF NOT EXISTS idx_exchanges_test ON exchanges(job_id, test_case_id);
+            CREATE INDEX IF NOT EXISTS idx_exchanges_param ON exchanges(job_id, parameter_name);
+            CREATE INDEX IF NOT EXISTS idx_exchanges_structure ON exchanges(job_id, structure_hash);
 
             CREATE TABLE IF NOT EXISTS job_checkpoints (
                 job_id TEXT PRIMARY KEY,
@@ -686,7 +700,8 @@ impl SqliteSink {
                     parameter_name, is_baseline, status_code, protocol, ttfb_us, total_us,
                     response_body_bytes, response_line_count, response_word_count,
                     body_sha256, body_simhash, anomaly_count, trigger_hits_json, error_kind,
-                    resent
+                    resent, test_case_id, payload_set_id, payload_index, header_names_hash,
+                    structure_hash
              FROM exchanges WHERE 1=1",
         );
         let mut vals: Vec<rusqlite::types::Value> = Vec::new();
@@ -721,6 +736,16 @@ impl SqliteSink {
         if let Some(kind) = &filter.error_kind {
             sql.push_str(" AND error_kind = ?");
             vals.push(rusqlite::types::Value::Text(kind.clone()));
+        }
+        for (column, value) in [
+            ("test_case_id", &filter.test_case_id),
+            ("parameter_name", &filter.parameter_name),
+            ("structure_hash", &filter.structure_hash),
+        ] {
+            if let Some(value) = value {
+                sql.push_str(&format!(" AND {column} = ?"));
+                vals.push(rusqlite::types::Value::Text(value.clone()));
+            }
         }
         sql.push_str(" ORDER BY sequence ASC");
         if let Some(lim) = filter.limit {
@@ -757,6 +782,11 @@ impl SqliteSink {
                     trigger_hits_json: r.get(18)?,
                     error_kind: r.get(19)?,
                     resent: r.get(20)?,
+                    test_case_id: r.get(21)?,
+                    payload_set_id: r.get(22)?,
+                    payload_index: r.get::<_, Option<i64>>(23)?.map(|v| v as u64),
+                    header_names_hash: r.get(24)?,
+                    structure_hash: r.get(25)?,
                 })
             })
             .map_err(|e| EngineError::Transport(format!("SQLite query map failed: {e}")))?;

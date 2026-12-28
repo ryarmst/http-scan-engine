@@ -8,7 +8,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 use engine_client::{
-    DefaultHttpEngine, ExchangeSink, FanoutSink, HttpEngine, HttpEngineBuilder, JobHandle,
+    DefaultHttpEngine, ExchangeQueryFilter, ExchangeSink, FanoutSink, HttpEngine, HttpEngineBuilder, JobHandle,
     ProgramJobConfig, SqliteSink,
 };
 use engine_core::{
@@ -277,7 +277,29 @@ impl ServerState {
     }
 
     pub async fn get_job(&self, job_id: &str) -> Option<Arc<JobHandle>> {
-        self.jobs.lock().await.get(job_id).cloned()
+        let job_id = job_id.parse::<JobId>().ok()?.prefixed();
+        self.jobs.lock().await.get(&job_id).cloned()
+    }
+
+    /// The job's ID as its results are stored. An unknown job is an error, because its results
+    /// would otherwise look like those of a job that found nothing.
+    pub async fn stored_job_id(&self, job_id: &str) -> Result<String, EngineError> {
+        let id = job_id.parse::<JobId>()?.prefixed();
+        let known = self.jobs.lock().await.contains_key(&id)
+            || self.sessions.lock().await.values().any(|s| s.job_id.prefixed() == id)
+            || self.sqlite.load_checkpoint(&id)?.is_some()
+            || !self
+                .sqlite
+                .query_summaries(&ExchangeQueryFilter {
+                    job_id: Some(id.clone()),
+                    limit: Some(1),
+                    ..Default::default()
+                })?
+                .is_empty();
+        match known {
+            true => Ok(id),
+            false => Err(EngineError::InvalidTarget(format!("job not found: {job_id}"))),
+        }
     }
 
     pub async fn list_jobs(&self) -> Vec<JobSnapshot> {

@@ -348,7 +348,11 @@ async fn dispatch_rpc(
 
         // --- SQLite Result Querying & WASMS HAR 1.2 Export ---
         "results.query" => {
-            let filter: ExchangeQueryFilter = serde_json::from_value(params).map_err(bad_params)?;
+            let mut filter: ExchangeQueryFilter =
+                serde_json::from_value(params).map_err(bad_params)?;
+            if let Some(id) = &filter.job_id {
+                filter.job_id = Some(state.stored_job_id(id).await.map_err(engine_err)?);
+            }
             let rows = state.sqlite.query_summaries(&filter).map_err(engine_err)?;
             Ok(json!({ "rows": rows }))
         }
@@ -375,10 +379,11 @@ async fn dispatch_rpc(
                 job_id: String,
             }
             let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let job_id = state.stored_job_id(&p.job_id).await.map_err(engine_err)?;
             let rows = state
                 .sqlite
                 .query_summaries(&ExchangeQueryFilter {
-                    job_id: Some(p.job_id),
+                    job_id: Some(job_id),
                     ..Default::default()
                 })
                 .map_err(engine_err)?;
@@ -408,12 +413,13 @@ async fn dispatch_rpc(
                 redaction: Option<WasmsRedactionRules>,
             }
             let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let job_id = state.stored_job_id(&p.job_id).await.map_err(engine_err)?;
             let ids: Vec<String> = match p.exchange_ids {
                 Some(list) => list,
                 None => state
                     .sqlite
                     .query_summaries(&ExchangeQueryFilter {
-                        job_id: Some(p.job_id),
+                        job_id: Some(job_id),
                         ..Default::default()
                     })
                     .map_err(engine_err)?
