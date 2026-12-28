@@ -80,6 +80,7 @@ pub struct LiveExchangeSummary {
     pub body_sha256: String,
     pub trigger_hits: Vec<String>,
     pub error_kind: Option<String>,
+    pub resent: bool,
 }
 
 impl From<&ExchangeRecord> for LiveExchangeSummary {
@@ -109,6 +110,7 @@ impl From<&ExchangeRecord> for LiveExchangeSummary {
                 .map(|h| h.rule_id.clone())
                 .collect(),
             error_kind: r.error.as_ref().map(|e| e.kind.clone()),
+            resent: r.resent,
         }
     }
 }

@@ -42,6 +42,12 @@ impl H1Connection {
         self.closed
     }
 
+    /// Whether another request can be sent. It can't if the server has closed the connection, or if
+    /// there is data left that would be taken for the next response, such as an unasked-for `408`.
+    pub fn is_reusable(&mut self) -> bool {
+        !self.closed && self.read_buf.is_empty() && self.stream.is_quiet()
+    }
+
     pub fn stream(&self) -> &InstrumentedStream {
         &self.stream
     }

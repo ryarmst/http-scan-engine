@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use engine_core::{
     apply_derived_fields, ConnectOptions, ConnectionId, ConnectionMetadata, EngineError,
     ExchangeId, ExchangeRecord, MaterializeContext, Protocol, ProtocolPreference, RateBudget,
-    RedirectPolicy, RequestPlan, ScanJobSpec, Scheme, ScopeGuardrail, SyncStrategy, Target,
-    WireRequest,
+    RedirectPolicy, RequestPlan, SafetyClass, ScanJobSpec, Scheme, ScopeGuardrail, SyncStrategy,
+    Target, WireRequest,
 };
 use engine_h1::{ConnTimings, H1Connection};
 use engine_h2::{H2ConnTimings, H2Connection};
@@ -188,7 +188,12 @@ impl DefaultHttpEngine {
     pub fn payload_store(&self) -> PayloadStore {
         self.inner.payload_store.clone()
     }
-    async fn execute_single_hop(&self, plan: &RequestPlan) -> Result<ExchangeRecord, EngineError> {
+    /// Sends one request. Sets `resent` if it was sent again after a reused connection closed.
+    async fn execute_single_hop(
+        &self,
+        plan: &RequestPlan,
+        resent: &mut bool,
+    ) -> Result<ExchangeRecord, EngineError> {
         let effective_proto = plan.options.protocol.unwrap_or(plan.target.protocol);
 
         // Enforce scope allowlist/excludes + SafetyClass ceiling pre-send.
@@ -258,8 +263,7 @@ impl DefaultHttpEngine {
                             .build_record(plan, out.sent_request, out.response, out.metrics, meta)
                             .await);
                     }
-                    Err(EngineError::ConnectionClosed(_)) => {}
-                    Err(e) => return Err(e),
+                    Err(e) => *resent |= resend_after(plan, e)?,
                 }
             }
         } else if effective_proto != ProtocolPreference::Http1Only {
@@ -280,13 +284,12 @@ impl DefaultHttpEngine {
                             .build_record(plan, out.sent_request, out.response, out.metrics, meta)
                             .await);
                     }
-                    Err(EngineError::ConnectionClosed(_)) => {}
-                    Err(e) => return Err(e),
+                    Err(e) => *resent |= resend_after(plan, e)?,
                 }
             }
         }
 
-        if effective_proto != ProtocolPreference::Http3Only {
+        if effective_proto != ProtocolPreference::Http3Only && !*resent {
             if let Some(pooled) = self.inner.pool.checkout_h1(&pool_key).await {
                 let PooledStream::H1(mut h1) = pooled.stream;
                 match h1
@@ -308,8 +311,8 @@ impl DefaultHttpEngine {
                             .build_record(plan, out.sent_request, out.response, out.metrics, meta)
                             .await);
                     }
-                    Err(EngineError::ConnectionClosed(_)) => {}
-                    Err(e) => return Err(e),
+                    Err(e) if h1.stream().io_metrics().bytes_read > 0 => return Err(e),
+                    Err(e) => *resent |= resend_after(plan, e)?,
                 }
             }
         }
@@ -537,6 +540,7 @@ impl DefaultHttpEngine {
             request: sent_request,
             response: Some(response),
             error: None,
+            resent: false,
             connection: meta,
             metrics,
             trigger_hits: Vec::new(),
@@ -559,8 +563,14 @@ impl HttpEngine for DefaultHttpEngine {
         };
 
         let mut hops = 0usize;
+        let mut resent = false;
         loop {
-            let record = self.execute_single_hop(&current_plan).await?;
+            let result = self.execute_single_hop(&current_plan, &mut resent).await;
+            let record = match result {
+                Ok(record) => ExchangeRecord { resent, ..record },
+                Err(e) if resent => return Err(EngineError::Resent(Box::new(e))),
+                Err(e) => return Err(e),
+            };
             for hook in &self.inner.hooks {
                 hook.after_exchange(&record).await;
             }
@@ -710,7 +720,7 @@ impl HttpEngine for DefaultHttpEngine {
         };
         self.inner
             .guardrail
-            .check_url_and_safety(&full_url, engine_core::SafetyClass::Safe)?;
+            .check_url_and_safety(&full_url, SafetyClass::Safe)?;
 
         let mut h1_target = target.clone();
         h1_target.protocol = ProtocolPreference::Http1Only;
@@ -770,6 +780,21 @@ impl HttpEngine for DefaultHttpEngine {
             sink,
         )
         .await
+    }
+}
+
+/// Decides what happens after a reused connection failed without a response: `Ok(false)` to send
+/// the request because the server didn't process it, `Ok(true)` to send it a second time because
+/// that does no harm, or the error.
+fn resend_after(plan: &RequestPlan, err: EngineError) -> Result<bool, EngineError> {
+    match err {
+        EngineError::NotProcessed(_) => Ok(false),
+        EngineError::ConnectionClosed(_) | EngineError::Transport(_)
+            if plan.request.is_repeatable() && plan.options.safety_class == SafetyClass::Safe =>
+        {
+            Ok(true)
+        }
+        err => Err(err),
     }
 }
 

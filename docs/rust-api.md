@@ -383,6 +383,7 @@ pub struct ExchangeRecord {
     pub request: SentRequest,                  // Structured + optional raw wire bytes + SHA-256
     pub response: Option<WireResponse>,        // None on transport/timeout error
     pub error: Option<ExchangeError>,
+    pub resent: bool,                          // Sent twice, see "Reused connections" in safety-and-metrics.md
 
     pub connection: ConnectionMetadata,        // conn_id, reused, protocol, remote_ip, tls_info, stream_id
     pub metrics: ExchangeMetrics,              // Full split timing + size + structural fingerprint metrics

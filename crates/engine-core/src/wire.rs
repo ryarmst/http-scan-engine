@@ -378,6 +378,13 @@ impl WireRequest {
         }
     }
 
+    /// Whether sending this twice does no harm: `GET`, `HEAD` or `OPTIONS` without a body. Raw
+    /// requests don't count, because they can hold a second request.
+    pub fn is_repeatable(&self) -> bool {
+        matches!(self, Self::Structured { method, body, .. }
+            if body.is_empty() && matches!(&method[..], b"GET" | b"HEAD" | b"OPTIONS"))
+    }
+
     /// Extract the request target bytes if known.
     pub fn target_bytes(&self) -> Option<&[u8]> {
         match self {
@@ -564,6 +571,10 @@ pub struct ExchangeRecord {
     pub request: SentRequest,
     pub response: Option<WireResponse>,
     pub error: Option<ExchangeError>,
+    /// A reused connection closed without a response, so the engine sent the request again. The
+    /// server may have processed it twice. This only happens to requests that are safe to repeat.
+    #[serde(default)]
+    pub resent: bool,
 
     pub connection: ConnectionMetadata,
     pub metrics: ExchangeMetrics,
