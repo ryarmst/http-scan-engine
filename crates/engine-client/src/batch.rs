@@ -515,7 +515,7 @@ impl RequestBatch for DefaultRequestBatch {
                                 trigger_hits: Vec::new(),
                             }
                         }
-                        Err(err) => failed_exchange(batch_id, idx as u64, &plan, err),
+                        Err(err) => failed_exchange(Some(batch_id), idx as u64, &plan, &err),
                     };
                     exchanges.push(rec);
                 }
@@ -573,7 +573,7 @@ impl RequestBatch for DefaultRequestBatch {
                                 trigger_hits: Vec::new(),
                             }
                         }
-                        Err(err) => failed_exchange(batch_id, idx as u64, &plan, err),
+                        Err(err) => failed_exchange(Some(batch_id), idx as u64, &plan, &err),
                     };
                     exchanges.push(rec);
                 }
@@ -600,7 +600,7 @@ impl RequestBatch for DefaultRequestBatch {
                         let idx = item.index;
                         let mut rec = match engine.send(item.plan.clone()).await {
                             Ok(r) => r,
-                            Err(err) => failed_exchange(batch_id, idx as u64, &item.plan, err),
+                            Err(err) => failed_exchange(Some(batch_id), idx as u64, &item.plan, &err),
                         };
                         rec.batch_id = Some(batch_id);
                         rec.sequence = idx as u64;
@@ -635,7 +635,7 @@ impl RequestBatch for DefaultRequestBatch {
                     }
                     let mut rec = match self.engine.send(item.plan.clone()).await {
                         Ok(r) => r,
-                        Err(err) => failed_exchange(batch_id, item.index as u64, &item.plan, err),
+                        Err(err) => failed_exchange(Some(batch_id), item.index as u64, &item.plan, &err),
                     };
                     rec.batch_id = Some(batch_id);
                     rec.sequence = item.index as u64;
@@ -709,7 +709,7 @@ impl RequestBatch for DefaultRequestBatch {
                                 metrics: out.metrics,
                                 trigger_hits: Vec::new(),
                             },
-                            Err(err) => failed_exchange(batch_id, idx as u64, &item.plan, err),
+                            Err(err) => failed_exchange(Some(batch_id), idx as u64, &item.plan, &err),
                         };
                         (idx, rec)
                     }));
@@ -737,11 +737,12 @@ impl RequestBatch for DefaultRequestBatch {
     }
 }
 
-fn failed_exchange(
-    batch_id: BatchId,
+/// The record of a request that got no response.
+pub(crate) fn failed_exchange(
+    batch_id: Option<BatchId>,
     sequence: u64,
     plan: &RequestPlan,
-    err: EngineError,
+    err: &EngineError,
 ) -> ExchangeRecord {
     let raw = plan
         .request
@@ -750,7 +751,7 @@ fn failed_exchange(
     ExchangeRecord {
         exchange_id: ExchangeId::new(),
         job_id: None,
-        batch_id: Some(batch_id),
+        batch_id,
         session_slot: plan.options.session_slot.clone(),
         sequence,
         attribution: plan.attribution.clone(),
@@ -758,7 +759,7 @@ fn failed_exchange(
         target: plan.target.clone(),
         request: SentRequest::from_wire(plan.request.clone(), &raw, plan.options.capture_raw_wire),
         response: None,
-        error: Some(ExchangeError::from(&err)),
+        error: Some(ExchangeError::from(err)),
         connection: ConnectionMetadata {
             connection_id: ConnectionId::new(),
             reused: false,

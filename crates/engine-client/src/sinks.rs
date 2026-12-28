@@ -404,6 +404,10 @@ pub struct ExchangeQueryFilter {
     pub state_id: Option<String>,
     pub is_baseline: Option<bool>,
     pub has_trigger_hits: Option<bool>,
+    /// `true` for requests without a response, whether they failed or were blocked.
+    pub has_error: Option<bool>,
+    /// Such as `timeout` or `scope_blocked`.
+    pub error_kind: Option<String>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
 }
@@ -699,6 +703,15 @@ impl SqliteSink {
         }
         if filter.has_trigger_hits == Some(true) {
             sql.push_str(" AND trigger_hits_json != '[]'");
+        }
+        match filter.has_error {
+            Some(true) => sql.push_str(" AND error_kind IS NOT NULL"),
+            Some(false) => sql.push_str(" AND error_kind IS NULL"),
+            None => {}
+        }
+        if let Some(kind) = &filter.error_kind {
+            sql.push_str(" AND error_kind = ?");
+            vals.push(rusqlite::types::Value::Text(kind.clone()));
         }
         sql.push_str(" ORDER BY sequence ASC");
         if let Some(lim) = filter.limit {

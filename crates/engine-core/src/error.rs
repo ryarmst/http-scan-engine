@@ -60,6 +60,13 @@ pub struct ExchangeError {
     pub message: String,
 }
 
+impl ExchangeError {
+    /// Whether the scope or safety check refused the request, so that nothing was sent.
+    pub fn is_blocked(&self) -> bool {
+        matches!(self.kind.as_str(), "scope_blocked" | "safety_class_exceeded")
+    }
+}
+
 impl From<&EngineError> for ExchangeError {
     fn from(err: &EngineError) -> Self {
         let kind = match err {

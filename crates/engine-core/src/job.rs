@@ -513,6 +513,10 @@ pub struct ExecutionPolicy {
     pub socket_opts: Option<SocketOptions>,
     #[serde(default)]
     pub default_derived_fields: Vec<DerivedField>,
+    /// Run a `multi_templated` job without the targets whose payloads can't be inserted, and
+    /// report those in `JobSnapshot::skipped_targets`. By default such a job is refused.
+    #[serde(default)]
+    pub skip_invalid_targets: bool,
 }
 
 /// Closed-loop adaptive concurrency & rate controller (AIMD + Vegas/BBR latency-knee & throughput plateau).
@@ -812,6 +816,8 @@ pub enum JobState {
     Completed,
     Cancelled,
     Aborted,
+    /// The job stopped because of an error. `JobSnapshot::error` says which.
+    Failed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -868,12 +874,32 @@ pub struct JobSnapshot {
     pub name: String,
     pub state: JobState,
     pub pause_reason: Option<PauseReason>,
+    /// Why the job is `failed`.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Requests that got a response.
     pub completed: u64,
+    /// Requests the job will attempt, if that is known when it starts.
     pub total: Option<u64>,
+    /// Requests that were attempted and got no response.
     pub failed: u64,
+    /// Requests that the scope or safety check refused. Nothing was sent.
+    #[serde(default)]
+    pub blocked: u64,
+    #[serde(default)]
+    pub skipped_targets: Vec<SkippedTarget>,
     pub trigger_hits: u64,
     pub paused_slots: Vec<String>,
     pub health: HealthSnapshot,
+}
+
+/// A target of a `multi_templated` job that was left out, because its payloads can't be inserted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedTarget {
+    /// Position in `targets`.
+    pub index: usize,
+    pub interaction_id: Option<String>,
+    pub error: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -883,6 +909,7 @@ pub struct JobSummary {
     pub final_state: JobState,
     pub completed: u64,
     pub failed: u64,
+    pub blocked: u64,
     pub trigger_hits: u64,
     pub duration: Duration,
 }

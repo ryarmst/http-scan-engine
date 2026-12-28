@@ -199,3 +199,32 @@ end
     let err = handle.wait().await.unwrap_err();
     assert!(err.to_string().contains("scope guardrail"));
 }
+
+/// A script that raises an error, or has no `run` function, ends as `failed` with the reason.
+#[tokio::test]
+async fn failed_scripts_say_why() {
+    let engine = HttpEngineBuilder::new().build().unwrap();
+    for (source, reason) in [
+        (r#"function run(ctx, args) error("boom") end"#, "boom"),
+        ("local x = 1", "function run"),
+    ] {
+        let program = LuauRuntime::new()
+            .compile(ScriptSpec {
+                language: ScriptLanguage::Luau,
+                source: source.into(),
+                args: json!({}),
+                limits: ScriptLimits::default(),
+            })
+            .unwrap();
+        let handle = engine
+            .start_program(ProgramJobConfig::new("broken"), program, Arc::new(MemorySink::new()))
+            .await
+            .unwrap();
+        while handle.status().await.state == JobState::Running {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let snap = handle.status().await;
+        assert_eq!(snap.state, JobState::Failed);
+        assert!(snap.error.as_deref().unwrap().contains(reason), "{:?}", snap.error);
+    }
+}
