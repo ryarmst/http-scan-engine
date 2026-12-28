@@ -4,6 +4,7 @@
 //! branching, and guaranteed `teardown`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::Instant;
 
 use base64::Engine as _;
 use engine_core::{
@@ -409,7 +410,9 @@ async fn run_step_list(
 
                 let rec = if let Some(alias) = pin_connection_alias {
                     if !pinned.contains_key(alias) {
-                        let conn = ctx
+                        ctx.checkpoint().await?;
+                        let started = Instant::now();
+                        let connected = ctx
                             .connect(
                                 &req_plan.target,
                                 ConnectOptions {
@@ -429,11 +432,30 @@ async fn run_step_list(
                                     socket_opts: req_plan.options.socket_opts.clone(),
                                 },
                             )
-                            .await?;
+                            .await;
+                        let conn = match connected {
+                            Ok(conn) => conn,
+                            Err(err) => {
+                                let took = started.elapsed();
+                                ctx.record_failure(&req_plan, Vec::new(), &err, took).await?;
+                                return Err(err);
+                            }
+                        };
                         pinned.insert(alias.clone(), conn);
                     }
                     let conn = pinned.get_mut(alias).unwrap();
-                    let r = conn.send(req_plan.request, req_plan.options).await?;
+                    let started = Instant::now();
+                    let sent = conn
+                        .send(req_plan.request.clone(), req_plan.options.clone())
+                        .await;
+                    let r = match sent {
+                        Ok(r) => r,
+                        Err(err) => {
+                            let took = started.elapsed();
+                            ctx.record_failure(&req_plan, Vec::new(), &err, took).await?;
+                            return Err(err);
+                        }
+                    };
                     ctx.record_external_exchange(r.clone()).await?;
                     r
                 } else {
@@ -452,7 +474,7 @@ async fn run_step_list(
                 Some(rec)
             }
             StepAction::Gate { strategy, items } => {
-                let mut gate = ctx.batch(strategy.clone());
+                let mut prepared_plans = Vec::with_capacity(items.len());
                 for item in items {
                     let mut req_plan = item.plan.clone();
                     req_plan.attribution.run_id = Some(run_id.to_string());
@@ -482,15 +504,12 @@ async fn run_step_list(
                     }
                     // Apply session slot placements before staging the gate.
                     let prepared = ctx.prepare_plan_for_gate(req_plan, run_vars).await?;
-                    gate.queue(prepared);
+                    prepared_plans.push(prepared);
                 }
-                let batch_res = gate.release().await?;
-                let mut last = None;
-                for ex in batch_res.exchanges {
-                    ctx.record_external_exchange(ex.clone()).await?;
-                    last = Some(ex);
-                }
-                last
+                ctx.release_plans(strategy.clone(), prepared_plans)
+                    .await?
+                    .exchanges
+                    .pop()
             }
         };
 

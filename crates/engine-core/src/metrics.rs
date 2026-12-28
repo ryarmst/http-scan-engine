@@ -68,6 +68,7 @@ pub struct TimingReport {
     pub ttfb: Option<Duration>,
     pub headers_read: Option<Duration>,
     pub body_read: Option<Duration>,
+    /// For a request that got no response: from the start of connecting or sending to the failure.
     pub total: Duration,
 }
 

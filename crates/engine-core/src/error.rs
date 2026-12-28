@@ -46,6 +46,16 @@ pub enum EngineError {
     #[error("connection closed: {0}")]
     ConnectionClosed(String),
 
+    /// The connection closed, and the server certainly didn't process the request. It was never
+    /// sent, or an HTTP/2 server refused it (RFC 9113, section 8.7).
+    #[error("connection closed: {0}")]
+    NotProcessed(String),
+
+    /// The request failed, and it or one of its redirects had been sent twice. See
+    /// [`crate::ExchangeRecord::resent`].
+    #[error("{0} (a request was sent twice, because a reused connection closed without a response)")]
+    Resent(Box<EngineError>),
+
     #[error("batch error: {0}")]
     Batch(String),
 
@@ -60,9 +70,17 @@ pub struct ExchangeError {
     pub message: String,
 }
 
-impl From<&EngineError> for ExchangeError {
-    fn from(err: &EngineError) -> Self {
-        let kind = match err {
+impl ExchangeError {
+    /// Whether the scope or safety check refused the request, so that nothing was sent.
+    pub fn is_blocked(&self) -> bool {
+        matches!(self.kind.as_str(), "scope_blocked" | "safety_class_exceeded")
+    }
+}
+
+impl EngineError {
+    /// The name stored as `error_kind`.
+    pub fn kind(&self) -> &'static str {
+        match self {
             EngineError::InvalidTarget(_) => "invalid_target",
             EngineError::UnsupportedProtocol(_) => "unsupported_protocol",
             EngineError::ScopeBlocked { .. } => "scope_blocked",
@@ -75,12 +93,18 @@ impl From<&EngineError> for ExchangeError {
             EngineError::Tls(_) => "tls",
             EngineError::Proxy(_) => "proxy",
             EngineError::Timeout { .. } => "timeout",
-            EngineError::ConnectionClosed(_) => "connection_closed",
+            EngineError::ConnectionClosed(_) | EngineError::NotProcessed(_) => "connection_closed",
+            EngineError::Resent(err) => err.kind(),
             EngineError::Batch(_) => "batch",
             EngineError::Io(_) => "io",
-        };
+        }
+    }
+}
+
+impl From<&EngineError> for ExchangeError {
+    fn from(err: &EngineError) -> Self {
         Self {
-            kind: kind.to_string(),
+            kind: err.kind().to_string(),
             message: err.to_string(),
         }
     }

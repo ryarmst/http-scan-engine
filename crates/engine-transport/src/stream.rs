@@ -1,10 +1,12 @@
 use std::io;
+use std::mem::MaybeUninit;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use engine_core::{EngineError, WireResponse};
+use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
@@ -42,6 +44,24 @@ impl TransportStream {
         self.tcp_ref()
             .set_nodelay(enabled)
             .map_err(|e| EngineError::Transport(format!("set_nodelay({enabled}) failed: {e}")))
+    }
+
+    /// Whether an idle connection is still open and has nothing to read. Doesn't wait.
+    fn is_quiet(&mut self) -> bool {
+        // Ask the socket itself, because tokio may not have seen its latest events yet.
+        let empty = |s: &Self| {
+            let peeked = SockRef::from(s.tcp_ref()).peek(&mut [MaybeUninit::uninit()]);
+            matches!(peeked, Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        };
+        if matches!(self, TransportStream::Plain(_)) {
+            return empty(self);
+        }
+        // TLS messages that carry no data, such as session tickets, are normal at any time. Reading
+        // consumes them, and only finishes if there is data or the server has closed.
+        let mut byte = [0u8; 1];
+        let mut cx = Context::from_waker(Waker::noop());
+        let read = Pin::new(&mut *self).poll_read(&mut cx, &mut ReadBuf::new(&mut byte));
+        read.is_pending() && empty(self)
     }
 
     #[cfg(target_os = "linux")]
@@ -152,6 +172,11 @@ impl InstrumentedStream {
 
     pub fn io_metrics(&self) -> ExchangeIoMetrics {
         self.io_metrics
+    }
+
+    /// Whether an idle connection is still open and has nothing to read. Doesn't wait.
+    pub fn is_quiet(&mut self) -> bool {
+        self.inner.is_quiet()
     }
 
     pub fn local_addr(&self) -> Option<SocketAddr> {

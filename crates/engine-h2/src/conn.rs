@@ -65,6 +65,9 @@ pub struct H2Connection {
     closed: bool,
 }
 
+/// The `RST_STREAM` error code for a stream that the server didn't process.
+const REFUSED_STREAM: u32 = 0x7;
+
 struct PendingStreamState {
     stream_id: u32,
     opts: RequestOptions,
@@ -96,16 +99,23 @@ struct PendingStreamState {
     anomalies: Vec<ParseAnomaly>,
     done: bool,
     rst_error: Option<u32>,
+    /// The server guarantees that it didn't process the request (RFC 9113, section 8.7).
+    refused: bool,
 }
 
 impl PendingStreamState {
     fn into_output(self) -> Result<H2ExchangeOutput, EngineError> {
         if let Some(code) = self.rst_error {
             if !self.headers_complete {
-                return Err(EngineError::ConnectionClosed(format!(
+                let msg = format!(
                     "HTTP/2 stream {} reset by peer (error_code={code:#x})",
                     self.stream_id
-                )));
+                );
+                return Err(if self.refused {
+                    EngineError::NotProcessed(msg)
+                } else {
+                    EngineError::ConnectionClosed(msg)
+                });
             }
         }
         let completed_mono_ns = mono_now_ns();
@@ -405,6 +415,7 @@ impl H2Connection {
                 anomalies: Vec::new(),
                 done: false,
                 rst_error: None,
+                refused: false,
             },
         );
 
@@ -576,6 +587,7 @@ impl H2Connection {
                     anomalies: Vec::new(),
                     done: false,
                     rst_error: None,
+                    refused: false,
                 },
             );
         }
@@ -850,6 +862,7 @@ impl H2Connection {
                 for st in pending.values_mut() {
                     if !st.done && st.stream_id > last_sid {
                         st.rst_error = Some(err_code);
+                        st.refused = frame.payload.len() >= 4;
                         st.done = true;
                     }
                 }
@@ -867,6 +880,7 @@ impl H2Connection {
                         0
                     };
                     st.rst_error = Some(code);
+                    st.refused = code == REFUSED_STREAM;
                     st.done = true;
                 }
             }
@@ -1173,7 +1187,7 @@ impl H2MultiplexClient {
 
         if self.tx.send(cmd).await.is_err() {
             self.in_flight.fetch_sub(1, Ordering::Relaxed);
-            return Err(EngineError::ConnectionClosed(
+            return Err(EngineError::NotProcessed(
                 "HTTP/2 multiplex driver closed".into(),
             ));
         }
@@ -1251,7 +1265,7 @@ impl H2Connection {
                                 for cmd in batch {
                                     if !self.is_healthy() {
                                         in_flight_drv.fetch_sub(1, Ordering::Relaxed);
-                                        let _ = cmd.reply.send(Err(EngineError::ConnectionClosed(
+                                        let _ = cmd.reply.send(Err(EngineError::NotProcessed(
                                             "HTTP/2 connection received GOAWAY or closed".into(),
                                         )));
                                         continue;
@@ -1338,6 +1352,7 @@ impl H2Connection {
                                                 anomalies: Vec::new(),
                                                 done: false,
                                                 rst_error: None,
+                                                refused: false,
                                             },
                                         );
                                         responders.insert(stream_id, reply);
@@ -1379,6 +1394,14 @@ impl H2Connection {
                 }
             }
             healthy_drv.store(false, Ordering::Relaxed);
+            // Nothing was sent for the requests that are still in the queue.
+            rx.close();
+            while let Some(cmd) = rx.recv().await {
+                in_flight_drv.fetch_sub(1, Ordering::Relaxed);
+                let _ = cmd.reply.send(Err(EngineError::NotProcessed(
+                    "HTTP/2 connection closed before the request was sent".into(),
+                )));
+            }
         });
 
         H2MultiplexClient {

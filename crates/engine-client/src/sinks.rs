@@ -404,6 +404,10 @@ pub struct ExchangeQueryFilter {
     pub state_id: Option<String>,
     pub is_baseline: Option<bool>,
     pub has_trigger_hits: Option<bool>,
+    /// `true` for requests without a response, whether they failed or were blocked.
+    pub has_error: Option<bool>,
+    /// Such as `timeout` or `scope_blocked`.
+    pub error_kind: Option<String>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
 }
@@ -430,6 +434,8 @@ pub struct ExchangeSummaryRow {
     pub anomaly_count: u16,
     pub trigger_hits_json: String,
     pub error_kind: Option<String>,
+    /// The request was sent twice. See [`ExchangeRecord::resent`].
+    pub resent: bool,
 }
 
 enum DbWriteCmd {
@@ -445,7 +451,7 @@ INSERT OR REPLACE INTO exchanges (
     status_code, protocol, ttfb_us, total_us,
     response_header_bytes, response_body_bytes, response_line_count, response_word_count,
     body_sha256, body_simhash, header_names_hash, structure_hash,
-    anomaly_count, trigger_hits_json, error_kind, record_json
+    anomaly_count, trigger_hits_json, error_kind, record_json, resent
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5,
     ?6, ?7, ?8, ?9,
@@ -453,7 +459,7 @@ INSERT OR REPLACE INTO exchanges (
     ?14, ?15, ?16, ?17,
     ?18, ?19, ?20, ?21,
     ?22, ?23, ?24, ?25,
-    ?26, ?27, ?28, ?29
+    ?26, ?27, ?28, ?29, ?30
 )
 "#;
 
@@ -515,7 +521,8 @@ impl SqliteSink {
                 anomaly_count INTEGER NOT NULL,
                 trigger_hits_json TEXT NOT NULL,
                 error_kind TEXT,
-                record_json TEXT NOT NULL
+                record_json TEXT NOT NULL,
+                resent INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_exchanges_job_seq ON exchanges(job_id, sequence);
@@ -534,6 +541,11 @@ impl SqliteSink {
             "#,
         )
         .map_err(|e| EngineError::Transport(format!("SQLite schema init failed: {e}")))?;
+        // Databases from before this column existed.
+        if conn.prepare("SELECT resent FROM exchanges").is_err() {
+            conn.execute_batch("ALTER TABLE exchanges ADD COLUMN resent INTEGER NOT NULL DEFAULT 0")
+                .map_err(|e| EngineError::Transport(format!("SQLite schema update failed: {e}")))?;
+        }
 
         let shared_conn = Arc::new(StdMutex::new(conn));
         let (tx, rx) = std::sync::mpsc::sync_channel::<DbWriteCmd>(8192);
@@ -673,7 +685,8 @@ impl SqliteSink {
             "SELECT exchange_id, job_id, sequence, session_slot, interaction_id, state_id,
                     parameter_name, is_baseline, status_code, protocol, ttfb_us, total_us,
                     response_body_bytes, response_line_count, response_word_count,
-                    body_sha256, body_simhash, anomaly_count, trigger_hits_json, error_kind
+                    body_sha256, body_simhash, anomaly_count, trigger_hits_json, error_kind,
+                    resent
              FROM exchanges WHERE 1=1",
         );
         let mut vals: Vec<rusqlite::types::Value> = Vec::new();
@@ -699,6 +712,15 @@ impl SqliteSink {
         }
         if filter.has_trigger_hits == Some(true) {
             sql.push_str(" AND trigger_hits_json != '[]'");
+        }
+        match filter.has_error {
+            Some(true) => sql.push_str(" AND error_kind IS NOT NULL"),
+            Some(false) => sql.push_str(" AND error_kind IS NULL"),
+            None => {}
+        }
+        if let Some(kind) = &filter.error_kind {
+            sql.push_str(" AND error_kind = ?");
+            vals.push(rusqlite::types::Value::Text(kind.clone()));
         }
         sql.push_str(" ORDER BY sequence ASC");
         if let Some(lim) = filter.limit {
@@ -734,6 +756,7 @@ impl SqliteSink {
                     anomaly_count: r.get::<_, i64>(17)? as u16,
                     trigger_hits_json: r.get(18)?,
                     error_kind: r.get(19)?,
+                    resent: r.get(20)?,
                 })
             })
             .map_err(|e| EngineError::Transport(format!("SQLite query map failed: {e}")))?;
@@ -836,6 +859,7 @@ fn commit_sqlite_batch(
                 trigger_hits_json,
                 record.error.as_ref().map(|e| e.kind.as_str()),
                 record_json,
+                record.resent,
             ])
             .map_err(|e| format!("SQLite batch insert failed: {e}"))?;
         }

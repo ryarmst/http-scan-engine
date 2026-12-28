@@ -104,6 +104,20 @@ pub struct LatencyDriftRule {
 }
 ```
 
+### Reused Connections
+
+The engine keeps connections open and reuses them. Before it reuses an idle HTTP/1.1 connection, it checks that the server hasn't closed it and that no unread data is waiting. Otherwise it opens a new one. TLS messages without data, such as session tickets, don't count.
+
+A connection can still close after a request was sent on it. What happens then depends on whether the server may have processed the request:
+
+| Case | Result |
+| :--- | :--- |
+| Nothing was sent, or an HTTP/2 server refused the stream (`GOAWAY` or `REFUSED_STREAM`) | The request is sent on another connection, whatever its method. |
+| The server may have processed it, and it is a `GET`, `HEAD` or `OPTIONS` without a body and with the safety class `safe` | It is sent once more, and the record has `resent: true`, also if it was redirected afterwards. |
+| The server may have processed it, and it is any other request, including every raw one | It isn't sent again. The record has an `error_kind` such as `connection_closed`. |
+
+This applies to single sends and to jobs. Pinned connections and synchronized batches never send a request again.
+
 ---
 
 ## 2. Per-Exchange Metrics Schema (`ExchangeMetrics`)

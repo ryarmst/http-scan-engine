@@ -69,9 +69,9 @@ pub enum PooledStream {
 }
 
 impl PooledStream {
-    pub fn is_healthy(&self) -> bool {
+    pub fn is_healthy(&mut self) -> bool {
         match self {
-            PooledStream::H1(c) => !c.is_closed(),
+            PooledStream::H1(c) => c.is_reusable(),
         }
     }
 }
@@ -157,7 +157,7 @@ impl ConnectionPool {
         let mut map = self.h1_idle.lock().await;
         let list = map.get_mut(key)?;
         let now = Instant::now();
-        while let Some(entry) = list.pop() {
+        while let Some(mut entry) = list.pop() {
             if entry.stream.is_healthy() && now.duration_since(entry.idle_since) <= self.idle_ttl {
                 return Some(entry);
             }

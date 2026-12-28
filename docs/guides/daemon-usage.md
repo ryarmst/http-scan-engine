@@ -55,7 +55,7 @@ cargo run -p engine-server
 - `ws.close` (`{ wsId, code?, reason? }`) — Cleanly closes the WebSocket session.
 
 ### Results & Evidence Export
-- `results.query` (`{ filter }`) — Paginated, indexed metric queries against `SqliteSink` (filter by `job_id`, `status_code`, `interaction_id`, `state_id`, `is_baseline`, `has_trigger_hits`).
+- `results.query` (`{ filter }`) — Paginated, indexed metric queries against `SqliteSink` (filter by `job_id`, `status_code`, `interaction_id`, `state_id`, `is_baseline`, `has_trigger_hits`, `has_error`, `error_kind`). Requests that failed or were blocked have rows too, with an `error_kind` such as `timeout`, `connection_closed` or `scope_blocked`. `resent` marks requests that were [sent twice](../safety-and-metrics.md#reused-connections).
 - `results.getExchange` (`{ exchangeId }`) — Fetches the full stored `ExchangeRecord` JSON.
 - `results.exportHar` (`{ jobId, redaction? }`) — Exports WASMS-canonical HAR 1.2 JSON exchanges with optional cookie/header redaction.
 

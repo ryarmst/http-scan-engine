@@ -79,6 +79,8 @@ pub struct LiveExchangeSummary {
     pub response_body_bytes: u64,
     pub body_sha256: String,
     pub trigger_hits: Vec<String>,
+    pub error_kind: Option<String>,
+    pub resent: bool,
 }
 
 impl From<&ExchangeRecord> for LiveExchangeSummary {
@@ -107,6 +109,8 @@ impl From<&ExchangeRecord> for LiveExchangeSummary {
                 .iter()
                 .map(|h| h.rule_id.clone())
                 .collect(),
+            error_kind: r.error.as_ref().map(|e| e.kind.clone()),
+            resent: r.resent,
         }
     }
 }
@@ -241,12 +245,9 @@ impl ServerState {
         });
         let fanout = Arc::new(FanoutSink::new(vec![self.sqlite.clone(), bus_sink]));
 
-        // Save initial checkpoint in SQLite.
+        let name = spec.name.clone();
         let spec_json = serde_json::to_string(&spec)
             .map_err(|e| EngineError::Serialization(e.to_string()))?;
-        let _ = self
-            .sqlite
-            .save_checkpoint(job_id, &spec.name, "running", 0, &spec_json);
 
         let handle = match spec.workload {
             WorkloadSpec::Script(script_spec) => {
@@ -260,6 +261,10 @@ impl ServerState {
             }
             _ => self.engine.start_job(spec, fanout).await?,
         };
+        // Saved once the job has started, so that a refused job leaves no checkpoint behind.
+        let _ = self
+            .sqlite
+            .save_checkpoint(job_id, &name, "running", 0, &spec_json);
 
         let canonical_id = handle.id().prefixed();
         debug_assert_eq!(canonical_id, job_id_str);
