@@ -49,16 +49,19 @@ impl TransportStream {
     /// Whether an idle connection is still open and has nothing to read. Doesn't wait.
     fn is_quiet(&mut self) -> bool {
         // Ask the socket itself, because tokio may not have seen its latest events yet.
-        let peeked = SockRef::from(self.tcp_ref()).peek(&mut [MaybeUninit::uninit()]);
-        if !matches!(peeked, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
-            return false;
+        let empty = |s: &Self| {
+            let peeked = SockRef::from(s.tcp_ref()).peek(&mut [MaybeUninit::uninit()]);
+            matches!(peeked, Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        };
+        if matches!(self, TransportStream::Plain(_)) {
+            return empty(self);
         }
-        // TLS may have decrypted more than was read, or a notice that the server is closing.
+        // TLS messages that carry no data, such as session tickets, are normal at any time. Reading
+        // consumes them, and only finishes if there is data or the server has closed.
         let mut byte = [0u8; 1];
         let mut cx = Context::from_waker(Waker::noop());
-        Pin::new(self)
-            .poll_read(&mut cx, &mut ReadBuf::new(&mut byte))
-            .is_pending()
+        let read = Pin::new(&mut *self).poll_read(&mut cx, &mut ReadBuf::new(&mut byte));
+        read.is_pending() && empty(self)
     }
 
     #[cfg(target_os = "linux")]

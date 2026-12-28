@@ -315,6 +315,7 @@ impl ScanContext {
         for plan in &plans {
             batch.queue(plan.clone());
         }
+        let started = Instant::now();
         match batch.release().await {
             Ok(result) => {
                 for ex in &result.exchanges {
@@ -323,8 +324,9 @@ impl ScanContext {
                 Ok(result)
             }
             Err(err) => {
+                let took = started.elapsed();
                 for plan in &plans {
-                    self.record_failure(plan, Vec::new(), &err).await?;
+                    self.record_failure(plan, Vec::new(), &err, took).await?;
                 }
                 Err(err)
             }
@@ -332,14 +334,15 @@ impl ScanContext {
     }
 
     /// Stores a record for a request that got no response, and counts it as failed or blocked.
-    /// Every request a job attempts is accounted for this way.
+    /// Every request a job attempts is accounted for this way. `took` is zero if nothing was sent.
     pub(crate) async fn record_failure(
         &self,
         plan: &RequestPlan,
         applied_payloads: Vec<AppliedPayload>,
         err: &EngineError,
+        took: Duration,
     ) -> Result<(), EngineError> {
-        let mut rec = failed_exchange(None, 0, plan, err);
+        let mut rec = failed_exchange(None, 0, plan, err, took);
         rec.applied_payloads = applied_payloads;
         self.record_external_exchange(rec).await
     }
@@ -353,7 +356,7 @@ impl ScanContext {
         match self.materialize_for_gate(&mut plan, run_vars).await {
             Ok(()) => Ok(plan),
             Err(err) => {
-                self.record_failure(&plan, Vec::new(), &err).await?;
+                self.record_failure(&plan, Vec::new(), &err, Duration::ZERO).await?;
                 Err(err)
             }
         }
@@ -429,8 +432,9 @@ impl ScanContext {
                 self.inner.sink.on_exchange(Arc::new(rec.clone())).await?;
                 Ok(rec)
             }
-            (Err(err), Some(plan)) => {
-                self.record_failure(&plan, applied_payloads, &err).await?;
+            (Err(err), Some((plan, started))) => {
+                let took = started.map_or(Duration::ZERO, |s| s.elapsed());
+                self.record_failure(&plan, applied_payloads, &err, took).await?;
                 Err(err)
             }
             // The job was stopped before this request's turn came.
@@ -438,13 +442,14 @@ impl ScanContext {
         }
     }
 
-    /// `attempted` receives the request as far as it was built, once the job gets to it.
+    /// `attempted` receives the request as far as it was built, once the job gets to it, and the
+    /// time at which the engine began to send it.
     async fn try_send(
         &self,
         base_plan: RequestPlan,
         applied_payloads: &[AppliedPayload],
         run_vars: &BTreeMap<String, String>,
-        attempted: &mut Option<RequestPlan>,
+        attempted: &mut Option<(RequestPlan, Option<Instant>)>,
     ) -> Result<ExchangeRecord, EngineError> {
         let slot_opt = base_plan.options.session_slot.clone();
         let max_retries = match &slot_opt {
@@ -458,7 +463,7 @@ impl ScanContext {
         loop {
             *attempted = None;
             self.checkpoint().await?;
-            *attempted = Some(base_plan.clone());
+            *attempted = Some((base_plan.clone(), None));
 
             // Wait on engine-wide keyed RateBudgets + per-job RPS pacer.
             self.inner
@@ -503,7 +508,7 @@ impl ScanContext {
                 plan.request = apply_derived_fields(plan.request, &all_derived, &mat_ctx)?;
             }
 
-            *attempted = Some(plan.clone());
+            *attempted = Some((plan.clone(), None));
             let url = plan.effective_url();
             self.inner
                 .guardrail
@@ -526,6 +531,7 @@ impl ScanContext {
             let exclude_from_drift = plan.options.exclude_from_drift;
 
             // Execute on wire!
+            *attempted = Some((plan.clone(), Some(Instant::now())));
             let send_res = self.inner.engine.send(plan.clone()).await;
 
             match send_res {
@@ -1007,7 +1013,8 @@ pub async fn spawn_scan_job(
                     }),
                 }
             }
-            if !skipped_targets.is_empty() && !spec.execution.skip_invalid_targets {
+            let none_left = skipped_targets.len() == targets.len();
+            if !skipped_targets.is_empty() && (none_left || !spec.execution.skip_invalid_targets) {
                 let list: Vec<String> = skipped_targets
                     .iter()
                     .map(|t| match &t.interaction_id {

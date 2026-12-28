@@ -486,6 +486,7 @@ impl RequestBatch for DefaultRequestBatch {
                     });
                 };
 
+                let started = Instant::now();
                 let outputs = staged
                     .conn
                     .release_single_packet(staged.streams, use_tcp_cork, staged.conn_timings)
@@ -516,7 +517,9 @@ impl RequestBatch for DefaultRequestBatch {
                                 trigger_hits: Vec::new(),
                             }
                         }
-                        Err(err) => failed_exchange(Some(batch_id), idx as u64, &plan, &err),
+                        Err(err) => {
+                            failed_exchange(Some(batch_id), idx as u64, &plan, &err, started.elapsed())
+                        }
                     };
                     exchanges.push(rec);
                 }
@@ -545,6 +548,7 @@ impl RequestBatch for DefaultRequestBatch {
                     });
                 };
 
+                let started = Instant::now();
                 let outputs = staged
                     .conn
                     .release_burst(staged.streams, staged.conn_timings)
@@ -575,7 +579,9 @@ impl RequestBatch for DefaultRequestBatch {
                                 trigger_hits: Vec::new(),
                             }
                         }
-                        Err(err) => failed_exchange(Some(batch_id), idx as u64, &plan, &err),
+                        Err(err) => {
+                            failed_exchange(Some(batch_id), idx as u64, &plan, &err, started.elapsed())
+                        }
                     };
                     exchanges.push(rec);
                 }
@@ -600,9 +606,12 @@ impl RequestBatch for DefaultRequestBatch {
                     handles.push(tokio::spawn(async move {
                         let _permit = sem.acquire_owned().await.unwrap();
                         let idx = item.index;
+                        let started = Instant::now();
                         let mut rec = match engine.send(item.plan.clone()).await {
                             Ok(r) => r,
-                            Err(err) => failed_exchange(Some(batch_id), idx as u64, &item.plan, &err),
+                            Err(err) => {
+                                failed_exchange(Some(batch_id), idx as u64, &item.plan, &err, started.elapsed())
+                            }
                         };
                         rec.batch_id = Some(batch_id);
                         rec.sequence = idx as u64;
@@ -635,9 +644,13 @@ impl RequestBatch for DefaultRequestBatch {
                     if i > 0 && !interval.is_zero() {
                         tokio::time::sleep(interval).await;
                     }
+                    let started = Instant::now();
                     let mut rec = match self.engine.send(item.plan.clone()).await {
                         Ok(r) => r,
-                        Err(err) => failed_exchange(Some(batch_id), item.index as u64, &item.plan, &err),
+                        Err(err) => {
+                            let took = started.elapsed();
+                            failed_exchange(Some(batch_id), item.index as u64, &item.plan, &err, took)
+                        }
                     };
                     rec.batch_id = Some(batch_id);
                     rec.sequence = item.index as u64;
@@ -683,6 +696,7 @@ impl RequestBatch for DefaultRequestBatch {
                         barrier.wait().await;
 
                         let idx = item.index;
+                        let started = Instant::now();
                         let rec = match item
                             .conn
                             .release_tail_and_read(
@@ -712,7 +726,9 @@ impl RequestBatch for DefaultRequestBatch {
                                 metrics: out.metrics,
                                 trigger_hits: Vec::new(),
                             },
-                            Err(err) => failed_exchange(Some(batch_id), idx as u64, &item.plan, &err),
+                            Err(err) => {
+                                failed_exchange(Some(batch_id), idx as u64, &item.plan, &err, started.elapsed())
+                            }
                         };
                         (idx, rec)
                     }));
@@ -740,13 +756,17 @@ impl RequestBatch for DefaultRequestBatch {
     }
 }
 
-/// The record of a request that got no response.
+/// The record of a request that got no response, `took` after the engine began to send it.
 pub(crate) fn failed_exchange(
     batch_id: Option<BatchId>,
     sequence: u64,
     plan: &RequestPlan,
     err: &EngineError,
+    took: Duration,
 ) -> ExchangeRecord {
+    let mut metrics = ExchangeMetrics::default();
+    metrics.timings.started_at_utc -= took;
+    metrics.timings.total = took;
     let raw = plan
         .request
         .to_h1_bytes(&plan.target)
@@ -773,7 +793,7 @@ pub(crate) fn failed_exchange(
             tls: None,
             stream_id: None,
         },
-        metrics: ExchangeMetrics::default(),
+        metrics,
         trigger_hits: Vec::new(),
     }
 }

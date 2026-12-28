@@ -565,7 +565,9 @@ impl HttpEngine for DefaultHttpEngine {
         let mut hops = 0usize;
         let mut resent = false;
         loop {
-            let result = self.execute_single_hop(&current_plan, &mut resent).await;
+            let mut hop_resent = false;
+            let result = self.execute_single_hop(&current_plan, &mut hop_resent).await;
+            resent |= hop_resent;
             let record = match result {
                 Ok(record) => ExchangeRecord { resent, ..record },
                 Err(e) if resent => return Err(EngineError::Resent(Box::new(e))),

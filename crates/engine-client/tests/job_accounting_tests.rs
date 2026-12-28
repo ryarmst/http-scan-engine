@@ -18,7 +18,8 @@ use engine_core::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// Answers every request with `200`, except that it closes the connection if the path has "crash".
+/// Answers every request with `200`, except that it closes the connection if the path has "crash",
+/// and doesn't answer if it has "hang".
 async fn spawn_target() -> Target {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -39,6 +40,9 @@ async fn spawn_target() -> Target {
                     raw.clear();
                     if path.contains("crash") {
                         return;
+                    }
+                    if path.contains("hang") {
+                        continue;
                     }
                     let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
                 }
@@ -302,14 +306,58 @@ async fn templates_that_cannot_be_filled_are_refused_or_skipped_by_name() {
         targets: vec![template(&target, "int_good", query_param()), bad.clone(), bad],
         baseline: None,
     });
-    let refused = engine.start_job(mixed.clone(), sink).await.err().unwrap().to_string();
+    let refused = engine.start_job(mixed.clone(), sink.clone()).await.err().unwrap().to_string();
     assert!(refused.contains("target 1 (int_bad)") && refused.contains("target 2 (int_bad)"), "{refused}");
     assert!(!refused.contains("int_good"));
+
+    // Without any valid target there is nothing to run, so skipping doesn't help.
+    let mut none = mixed.clone();
+    none.execution.skip_invalid_targets = true;
+    let WorkloadSpec::MultiTemplated { targets, .. } = &mut none.workload else { unreachable!() };
+    targets.remove(0);
+    let refused = engine.start_job(none, sink.clone()).await.err().unwrap().to_string();
+    assert!(refused.contains("2 of 2 targets"), "{refused}");
 
     mixed.execution = ExecutionPolicy { skip_invalid_targets: true, ..Default::default() };
     let (snap, rows) = run(mixed).await;
     assert_eq!((snap.state, rows.len()), (JobState::Completed, 3));
     assert_eq!(snap.skipped_targets.iter().map(|t| t.index).collect::<Vec<_>>(), [1, 2]);
+}
+
+#[tokio::test]
+async fn failed_requests_show_how_long_they_took() {
+    let target = spawn_target().await;
+    let mut hang = get(&target, "/hang");
+    hang.options.timeouts.read = Duration::from_millis(300);
+    let items = vec![hang, get(&target, "/crash"), get(&target, "/admin")];
+    let batch = |strategy, items: &[RequestPlan]| WorkloadSpec::Batched {
+        strategy,
+        rounds: 1,
+        round_delay: Duration::ZERO,
+        setup: Vec::new(),
+        items: items.to_vec(),
+        teardown: Vec::new(),
+    };
+    for workload in [
+        WorkloadSpec::Requests { items: items.clone() },
+        batch(SyncStrategy::Concurrent { max_in_flight: 3 }, &items[..2]),
+        batch(SyncStrategy::h1_last_byte_sync(), &items[..2]),
+    ] {
+        let mut spec = job(workload);
+        spec.safety.scope_excludes = vec!["/admin".into()];
+        let engine = HttpEngineBuilder::new().build().unwrap();
+        let sqlite = Arc::new(SqliteSink::open_in_memory().unwrap());
+        ended(&engine.start_job(spec, sqlite.clone()).await.unwrap()).await;
+        for r in sqlite.query_summaries(&ExchangeQueryFilter::default()).unwrap() {
+            let (id, us) = (r.interaction_id.unwrap(), r.total_us);
+            let expected = match id.as_str() {
+                "/hang" => us >= 300_000,
+                "/crash" => us > 0 && us < 300_000,
+                _ => us == 0,
+            };
+            assert!(expected, "{id} took {us} µs");
+        }
+    }
 }
 
 struct Broken {

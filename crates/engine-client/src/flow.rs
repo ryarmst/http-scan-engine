@@ -4,6 +4,7 @@
 //! branching, and guaranteed `teardown`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::Instant;
 
 use base64::Engine as _;
 use engine_core::{
@@ -410,6 +411,7 @@ async fn run_step_list(
                 let rec = if let Some(alias) = pin_connection_alias {
                     if !pinned.contains_key(alias) {
                         ctx.checkpoint().await?;
+                        let started = Instant::now();
                         let connected = ctx
                             .connect(
                                 &req_plan.target,
@@ -434,20 +436,23 @@ async fn run_step_list(
                         let conn = match connected {
                             Ok(conn) => conn,
                             Err(err) => {
-                                ctx.record_failure(&req_plan, Vec::new(), &err).await?;
+                                let took = started.elapsed();
+                                ctx.record_failure(&req_plan, Vec::new(), &err, took).await?;
                                 return Err(err);
                             }
                         };
                         pinned.insert(alias.clone(), conn);
                     }
                     let conn = pinned.get_mut(alias).unwrap();
+                    let started = Instant::now();
                     let sent = conn
                         .send(req_plan.request.clone(), req_plan.options.clone())
                         .await;
                     let r = match sent {
                         Ok(r) => r,
                         Err(err) => {
-                            ctx.record_failure(&req_plan, Vec::new(), &err).await?;
+                            let took = started.elapsed();
+                            ctx.record_failure(&req_plan, Vec::new(), &err, took).await?;
                             return Err(err);
                         }
                     };

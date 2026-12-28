@@ -1,13 +1,14 @@
 //! A request that changes data is never sent twice, and a repeated one is marked.
 
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use engine_client::{ExchangeQueryFilter, ExchangeSink, HttpEngine, HttpEngineBuilder, SqliteSink};
 use engine_core::{
-    HpackEncodingPolicy, HpackField, JobState, ProtocolPreference, RatePolicy, RequestPlan,
-    SafetyClass, SafetyPolicy, ScanJobSpec, Target, TlsProfile, WireRequest, WorkloadSpec, SCAN_IR_VERSION,
+    HpackEncodingPolicy, HpackField, JobState, ProtocolPreference, RatePolicy, RedirectPolicy,
+    RequestPlan, SafetyClass, SafetyPolicy, ScanJobSpec, Target, TlsProfile, WireRequest, WorkloadSpec, SCAN_IR_VERSION,
 };
 use engine_h2::{
     encode_settings, encode_wire_frame, extract_headers_fragment, flags, frame_type,
@@ -16,13 +17,15 @@ use engine_h2::{
 use engine_transport::tls_profile_with_root_pem;
 use rustls::pki_types::PrivateKeyDer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::server::TlsStream;
 
 type Log = Arc<Mutex<Vec<String>>>;
 
 /// Answers with `200`, except for these paths:
 /// `/drop` closes without an answer, `/once` does so the first time only, `/partial` closes after
-/// an interim `100`, `/last` closes just after its answer, `/late` sends an unasked-for `408` then.
+/// an interim `100`, `/last` closes just after its answer, `/late` sends an unasked-for `408` then,
+/// and `/moved` redirects to `/ok`.
 async fn serve_h1<S: AsyncRead + AsyncWrite + Unpin>(mut sock: S, log: Log) {
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
@@ -49,7 +52,11 @@ async fn serve_h1<S: AsyncRead + AsyncWrite + Unpin>(mut sock: S, log: Log) {
             let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
             return;
         }
-        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let _ = match line.contains("/moved") {
+            true => sock.write_all(b"HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\n\r\n"),
+            false => sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+        }
+        .await;
         let _ = sock.flush().await;
         if line.contains("/last") {
             let _ = sock.shutdown().await;
@@ -135,6 +142,23 @@ async fn a_safe_request_is_sent_again_and_marked() {
         assert!(rec.unwrap().resent);
         assert_eq!(count(&log, &format!("{method} /once")), 2);
     }
+}
+
+#[tokio::test]
+async fn a_repeated_redirect_does_not_affect_the_next_request() {
+    let (target, log) = h1_target().await;
+    let engine = HttpEngineBuilder::new().build().unwrap();
+    engine.send(plan(&target, "GET", "/ok")).await.unwrap();
+    let mut moved = plan(&target, "GET", "/once/moved");
+    moved.options.redirects = RedirectPolicy::Follow {
+        max_hops: 1,
+        preserve_auth_cross_origin: false,
+    };
+    let rec = engine.send(moved).await.unwrap();
+    assert_eq!(rec.metrics.status_code, Some(200));
+    assert!(rec.resent, "the first request was sent twice");
+    assert!(rec.connection.reused, "the second one can use an open connection");
+    assert_eq!((count(&log, "GET /once/moved"), count(&log, "GET /ok")), (2, 2));
 }
 
 #[tokio::test]
@@ -252,14 +276,18 @@ async fn closed_idle_connections_are_not_used() {
     idle_connections_are_checked(target, log, None).await;
 }
 
-#[tokio::test]
-async fn closed_idle_tls_connections_are_not_used() {
+/// Accepts TLS 1.3 connections and hands each to `serve`.
+async fn tls_target<F, Fut>(serve: F) -> (Target, TlsProfile)
+where
+    F: Fn(TlsStream<TcpStream>) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let key = PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![cert.cert.der().clone()], key)
@@ -267,23 +295,49 @@ async fn closed_idle_tls_connections_are_not_used() {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let log = Log::default();
-    let l = log.clone();
     tokio::spawn(async move {
         while let Ok((sock, _)) = listener.accept().await {
-            let (acceptor, l) = (acceptor.clone(), l.clone());
-            tokio::spawn(async move {
-                if let Ok(tls) = acceptor.accept(sock).await {
-                    serve_h1(tls, l).await;
-                }
-            });
+            if let Ok(tls) = acceptor.accept(sock).await {
+                tokio::spawn(serve(tls));
+            }
         }
     });
     let mut target = Target::https("localhost", addr.port());
     target.resolve_override = Some(addr);
     target.protocol = ProtocolPreference::Http1Only;
-    let tls = tls_profile_with_root_pem(cert.cert.pem().into_bytes());
+    (target, tls_profile_with_root_pem(cert.cert.pem().into_bytes()))
+}
+
+#[tokio::test]
+async fn closed_idle_tls_connections_are_not_used() {
+    let log = Log::default();
+    let l = log.clone();
+    let (target, tls) = tls_target(move |sock| serve_h1(sock, l.clone())).await;
     idle_connections_are_checked(target, log, Some(tls)).await;
+}
+
+/// TLS 1.3 servers may send session tickets or new keys at any time.
+#[tokio::test]
+async fn tls_messages_without_data_do_not_end_reuse() {
+    let (target, tls) = tls_target(|mut sock| async move {
+        let mut buf = [0u8; 4096];
+        while matches!(sock.read(&mut buf).await, Ok(n) if n > 0) {
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+            let _ = sock.flush().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            sock.get_mut().1.refresh_traffic_keys().unwrap();
+            let _ = sock.flush().await;
+        }
+    })
+    .await;
+    let engine = HttpEngineBuilder::new().build().unwrap();
+    for i in 0..5 {
+        let mut plan = plan(&target, "POST", "/ok");
+        plan.options.tls_profile = Some(tls.clone());
+        let rec = engine.send(plan).await.unwrap();
+        assert_eq!(rec.connection.reused, i > 0);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// An HTTP/2 server. `/drop` closes the connection, `/goaway` refuses the stream with a `GOAWAY`,

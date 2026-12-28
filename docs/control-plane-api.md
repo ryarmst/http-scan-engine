@@ -36,7 +36,7 @@ All requests follow standard JSON-RPC 2.0 (`{ "jsonrpc": "2.0", "id": 1, "method
 
 | Method | Parameters | Returns | Notes |
 | :--- | :--- | :--- | :--- |
-| `jobs.create` | `{ spec: ScanJobSpec, sink?: SinkConfig }` | `{ jobId, status }` | Compiles and starts (or creates in `paused` state) a scan job—supporting `requests`, `templated`, `batched`, declarative `flow` (`FlowSpec`), or embedded `script` (`ScriptSpec`). Refuses templates whose payloads can't be inserted. For `multi_templated`, the error names each such target; `execution.skip_invalid_targets` runs the others and lists the skipped ones in `JobSnapshot.skipped_targets`. |
+| `jobs.create` | `{ spec: ScanJobSpec, sink?: SinkConfig }` | `{ jobId, status }` | Compiles and starts (or creates in `paused` state) a scan job—supporting `requests`, `templated`, `batched`, declarative `flow` (`FlowSpec`), or embedded `script` (`ScriptSpec`). Refuses templates whose payloads can't be inserted. For `multi_templated`, the error names each such target; `execution.skip_invalid_targets` runs the others and lists the skipped ones in `JobSnapshot.skipped_targets`, unless no target is left. |
 | `jobs.list` | `{ status?: JobState[] }` | `{ jobs: JobSnapshot[] }` | Lists active and completed jobs with progress and health counters. |
 | `jobs.get` | `{ jobId }` | `JobSnapshot` | Detailed state, effective rate, baseline vs. current latency percentiles, pause reason. `completed`, `failed` and `blocked` count each attempted request once, and each has a stored record. A job that stops because of an error is `failed`, and `error` says why. |
 | `jobs.pause` | `{ jobId, reason? }` | `{ ok: true, status }` | Immediately halts new request dispatch while letting in-flight requests drain cleanly. |

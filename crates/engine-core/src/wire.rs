@@ -573,6 +573,7 @@ pub struct ExchangeRecord {
     pub error: Option<ExchangeError>,
     /// A reused connection closed without a response, so the engine sent the request again. The
     /// server may have processed it twice. This only happens to requests that are safe to repeat.
+    /// Also set if this happened to a request that was redirected to this one.
     #[serde(default)]
     pub resent: bool,
 

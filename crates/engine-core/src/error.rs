@@ -51,8 +51,9 @@ pub enum EngineError {
     #[error("connection closed: {0}")]
     NotProcessed(String),
 
-    /// The request failed when it was sent again. See [`crate::ExchangeRecord::resent`].
-    #[error("{0} (sent again after a reused connection closed without a response)")]
+    /// The request failed, and it or one of its redirects had been sent twice. See
+    /// [`crate::ExchangeRecord::resent`].
+    #[error("{0} (a request was sent twice, because a reused connection closed without a response)")]
     Resent(Box<EngineError>),
 
     #[error("batch error: {0}")]
