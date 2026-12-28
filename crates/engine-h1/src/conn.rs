@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use engine_core::{
-    compute_structure_hash, hash_header_names, normalize_content_type, EngineError,
+    hash_header_names, normalize_content_type, EngineError,
     ExchangeMetrics, ParseAnomaly, RequestOptions, SentRequest, Target, TimingReport, WireRequest,
     WireResponse,
 };
@@ -424,7 +424,7 @@ impl H1Connection {
 
         let completed_mono_ns = mono_now_ns();
         let io = self.stream.io_metrics();
-        let collected = collector.finalize();
+        let collected = collector.finalize(content_type_norm.as_deref());
         anomalies.extend(collected.anomalies);
 
         let write_started = io.write_started_mono_ns.unwrap_or(completed_mono_ns);
@@ -456,8 +456,6 @@ impl H1Connection {
         };
 
         let header_names_hash = hash_header_names(&parsed.headers);
-        let structure_hash =
-            compute_structure_hash(content_type_norm.as_deref(), &collected.stored_body);
 
         let response = WireResponse {
             protocol: parsed.protocol,
@@ -491,9 +489,10 @@ impl H1Connection {
             body_sha256: collected.metrics.sha256,
             body_simhash: collected.metrics.simhash,
             header_names_hash,
-            structure_hash,
+            structure_hash: collected.structure_hash,
             anomaly_count: response.anomalies.len() as u16,
             body_truncated: collected.truncated,
+            request_body_truncated: false,
         };
 
         let keep_alive = parsed.keep_alive && !self.closed && !parsed.is_upgrade;

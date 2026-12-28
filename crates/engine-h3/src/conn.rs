@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use chrono::Utc;
 use engine_core::{
-    compute_structure_hash, hash_header_names, normalize_content_type, BodyCollector,
+    hash_header_names, normalize_content_type, BodyCollector,
     ConnectOptions, EngineError, ExchangeMetrics, HpackEncodingPolicy, HpackField, Http3Profile,
     ParseAnomaly, Protocol, RawFramePayload, RawHeader, RequestOptions, SentRequest, Target,
     TimingReport, TlsMetadata, TlsProfile, WireRequest, WireResponse,
@@ -772,15 +772,15 @@ async fn read_h3_response(
     let completed_mono_ns = mono_now_ns();
     let max_stored = opts.max_response_body_bytes.unwrap_or(256 * 1024);
     let max_decoded = opts.max_decoded_body_bytes.unwrap_or(16 * 1024 * 1024);
-    let collected = collector
-        .unwrap_or_else(|| BodyCollector::new(None, max_stored, max_decoded))
-        .finalize();
-    anomalies.extend(collected.anomalies);
-
     let content_type_norm = headers
         .iter()
         .find(|h| h.name_eq_ignore_ascii_case(b"content-type"))
         .map(|h| normalize_content_type(&h.value_str_lossy()));
+    let collected = collector
+        .unwrap_or_else(|| BodyCollector::new(None, max_stored, max_decoded))
+        .finalize(content_type_norm.as_deref());
+    anomalies.extend(collected.anomalies);
+
     let content_encoding = headers
         .iter()
         .find(|h| h.name_eq_ignore_ascii_case(b"content-encoding"))
@@ -817,7 +817,6 @@ async fn read_h3_response(
     };
 
     let header_names_hash = hash_header_names(&headers);
-    let structure_hash = compute_structure_hash(content_type_norm.as_deref(), &collected.stored_body);
 
     let raw_status_line = match status_code {
         Some(c) => Bytes::from(format!("HTTP/3 {c}")),
@@ -856,9 +855,10 @@ async fn read_h3_response(
         body_sha256: collected.metrics.sha256,
         body_simhash: collected.metrics.simhash,
         header_names_hash,
-        structure_hash,
+        structure_hash: collected.structure_hash,
         anomaly_count: response.anomalies.len() as u16,
         body_truncated: collected.truncated,
+        request_body_truncated: false,
     };
 
     Ok(H3ExchangeOutput {

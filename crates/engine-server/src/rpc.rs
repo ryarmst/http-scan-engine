@@ -1,13 +1,12 @@
 //! JSON-RPC 2.0 handler (`POST /rpc`) and liveness/capabilities endpoint (`GET /health`).
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
-use engine_client::{exchange_to_wasms_har, ExchangeQueryFilter, HttpEngine, WasmsRedactionRules};
+use engine_client::{exchange_to_wasms_har, ExchangeQueryFilter, GroupField, HttpEngine, WasmsRedactionRules};
 use engine_core::{
     ConnectOptions, RateBudget, RatePolicy, RequestPlan, SafetyPolicy, ScanJobSpec,
     SessionSlotUpdate, SyncStrategy, Target, SCAN_IR_VERSION,
@@ -372,36 +371,22 @@ async fn dispatch_rpc(
             serde_json::to_value(rec).map_err(ser_err)
         }
 
+        // Takes the filter of `results.query` as well.
         "results.summary" => {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct P {
-                job_id: String,
-            }
-            let p: P = serde_json::from_value(params).map_err(bad_params)?;
-            let job_id = state.stored_job_id(&p.job_id).await.map_err(engine_err)?;
-            let rows = state
-                .sqlite
-                .query_summaries(&ExchangeQueryFilter {
-                    job_id: Some(job_id),
-                    ..Default::default()
-                })
-                .map_err(engine_err)?;
-            let mut by_status: BTreeMap<String, usize> = BTreeMap::new();
-            let mut by_body_sha: BTreeMap<String, usize> = BTreeMap::new();
-            for r in &rows {
-                let s = r
-                    .status_code
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "error".into());
-                *by_status.entry(s).or_insert(0) += 1;
-                *by_body_sha.entry(r.body_sha256.clone()).or_insert(0) += 1;
-            }
-            Ok(json!({
-                "total": rows.len(),
-                "byStatus": by_status,
-                "uniqueBodies": by_body_sha.len()
-            }))
+            let mut params = params;
+            let group_by = params
+                .as_object_mut()
+                .and_then(|p| p.remove("groupBy"))
+                .map_or(Ok(Vec::new()), serde_json::from_value::<Vec<GroupField>>)
+                .map_err(bad_params)?;
+            let mut filter: ExchangeQueryFilter =
+                serde_json::from_value(params).map_err(bad_params)?;
+            let job_id = filter
+                .job_id
+                .ok_or_else(|| (-32602, "jobId is missing".to_string()))?;
+            filter.job_id = Some(state.stored_job_id(&job_id).await.map_err(engine_err)?);
+            let summary = state.sqlite.summarize(&filter, &group_by).map_err(engine_err)?;
+            serde_json::to_value(summary).map_err(ser_err)
         }
 
         "results.exportHar" => {

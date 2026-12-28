@@ -3,10 +3,11 @@ use std::io::Read;
 use bytes::{Bytes, BytesMut};
 use flate2::read::{DeflateDecoder, GzDecoder};
 
-use crate::{BodyMetricsSnapshot, ParseAnomaly, StreamingBodyMetrics};
+use crate::{compute_structure_hash, BodyMetricsSnapshot, ParseAnomaly, StreamingBodyMetrics};
 
 /// Accumulates wire body bytes, optionally decompresses with a strict bomb cap,
-/// feeds `StreamingBodyMetrics`, and caps the retained `WireResponse.body`.
+/// feeds `StreamingBodyMetrics`, and caps the retained `WireResponse.body`. The body is kept
+/// up to `max_decoded_bytes` until the end, so that the structure hash covers all of it.
 pub struct BodyCollector {
     wire_bytes: u64,
     content_encoding: Option<String>,
@@ -23,6 +24,7 @@ pub struct CollectedBody {
     pub stored_body: Bytes,
     pub wire_bytes: u64,
     pub metrics: BodyMetricsSnapshot,
+    pub structure_hash: Option<u64>,
     pub truncated: bool,
     pub anomalies: Vec<ParseAnomaly>,
 }
@@ -61,8 +63,9 @@ impl BodyCollector {
         self.wire_bytes += chunk.len() as u64;
         if let Some(metrics) = &mut self.direct_metrics {
             metrics.update(chunk);
-            if self.direct_store.len() < self.max_store_bytes {
-                let remaining = self.max_store_bytes - self.direct_store.len();
+            let limit = self.max_decoded_bytes.max(self.max_store_bytes);
+            if self.direct_store.len() < limit {
+                let remaining = limit - self.direct_store.len();
                 let take = remaining.min(chunk.len());
                 self.direct_store.extend_from_slice(&chunk[..take]);
                 if take < chunk.len() {
@@ -78,18 +81,33 @@ impl BodyCollector {
         }
     }
 
-    pub fn finalize(mut self) -> CollectedBody {
+    /// `content_type` in its normal form, for the structure hash.
+    pub fn finalize(self, content_type: Option<&str>) -> CollectedBody {
+        let max_store_bytes = self.max_store_bytes;
+        let mut collected = self.collect();
+        collected.structure_hash = compute_structure_hash(content_type, &collected.stored_body);
+        if collected.stored_body.len() > max_store_bytes {
+            // A copy, because a slice would keep the whole body in memory.
+            collected.stored_body = Bytes::copy_from_slice(&collected.stored_body[..max_store_bytes]);
+            collected.truncated = true;
+        }
+        collected
+    }
+
+    fn collect(mut self) -> CollectedBody {
         if let Some(metrics) = self.direct_metrics.take() {
             return CollectedBody {
                 stored_body: self.direct_store.freeze(),
                 wire_bytes: self.wire_bytes,
                 metrics: metrics.finalize(),
+                structure_hash: None,
                 truncated: self.direct_truncated,
                 anomalies: self.anomalies,
             };
         }
 
         let enc = self.content_encoding.as_deref().unwrap_or("");
+        let keep = self.max_decoded_bytes.max(self.max_store_bytes);
         let mut metrics = StreamingBodyMetrics::new();
         let mut stored = BytesMut::new();
         let mut truncated = false;
@@ -98,7 +116,7 @@ impl BodyCollector {
             "gzip" | "x-gzip" => stream_bounded_read(
                 GzDecoder::new(self.raw_encoded.as_slice()),
                 self.max_decoded_bytes,
-                self.max_store_bytes,
+                keep,
                 &mut metrics,
                 &mut stored,
                 &mut truncated,
@@ -107,7 +125,7 @@ impl BodyCollector {
             "deflate" => stream_bounded_read(
                 DeflateDecoder::new(self.raw_encoded.as_slice()),
                 self.max_decoded_bytes,
-                self.max_store_bytes,
+                keep,
                 &mut metrics,
                 &mut stored,
                 &mut truncated,
@@ -116,7 +134,7 @@ impl BodyCollector {
             "br" => stream_bounded_read(
                 brotli::Decompressor::new(self.raw_encoded.as_slice(), 4096),
                 self.max_decoded_bytes,
-                self.max_store_bytes,
+                keep,
                 &mut metrics,
                 &mut stored,
                 &mut truncated,
@@ -124,7 +142,7 @@ impl BodyCollector {
             ),
             _ => {
                 metrics.update(&self.raw_encoded);
-                let take = self.max_store_bytes.min(self.raw_encoded.len());
+                let take = keep.min(self.raw_encoded.len());
                 stored.extend_from_slice(&self.raw_encoded[..take]);
                 if take < self.raw_encoded.len() {
                     truncated = true;
@@ -141,7 +159,7 @@ impl BodyCollector {
             metrics = StreamingBodyMetrics::new();
             metrics.update(&self.raw_encoded);
             stored.clear();
-            let take = self.max_store_bytes.min(self.raw_encoded.len());
+            let take = keep.min(self.raw_encoded.len());
             stored.extend_from_slice(&self.raw_encoded[..take]);
             truncated = take < self.raw_encoded.len();
         }
@@ -150,6 +168,7 @@ impl BodyCollector {
             stored_body: stored.freeze(),
             wire_bytes: self.wire_bytes,
             metrics: metrics.finalize(),
+            structure_hash: None,
             truncated,
             anomalies: self.anomalies,
         }

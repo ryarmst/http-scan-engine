@@ -12,7 +12,8 @@ use engine_core::{
     apply_derived_fields, evaluate_all_criteria, validate_criterion, AppliedPayload, BatchResult,
     CombinatorMode, ConnectOptions, EngineError, EngineEvent, EvalContext, ExchangeId,
     ExchangeRecord, JobId, JobSnapshot, JobState, JobSummary, MaterializeContext, PauseReason,
-    PayloadSource, RatePolicy, RequestPlan, SafetyPolicy, ScanJobSpec, ScopeGuardrail,
+    PayloadSource, RatePolicy, RequestOptions, RequestPlan, RetentionPolicy, SafetyPolicy,
+    ScanJobSpec, ScopeGuardrail,
     SessionSlotUpdate, SkippedTarget, SyncStrategy, Target, TemplateTarget, TriggerAction,
     TriggerHit, TriggerRule, WorkloadSpec,
 };
@@ -27,6 +28,7 @@ use crate::pinned::PinnedConnection;
 use crate::rate::{
     AutoTuneController, DynamicConcurrencyGate, JobRateLimiter, PayloadStore, RateBudgetManager,
 };
+use crate::retention::Keep;
 use crate::safety::{HealthDecision, HealthMonitor};
 use crate::session::{SessionSlotManager, SlotObserveOutcome};
 use crate::sinks::ExchangeSink;
@@ -54,6 +56,7 @@ struct JobControlInner {
     triggers: Vec<TriggerRule>,
     default_derived: Vec<engine_core::DerivedField>,
     safety_policy: SafetyPolicy,
+    retention: RetentionPolicy,
 
     state: Mutex<(JobState, Option<PauseReason>)>,
     pause_notify: Notify,
@@ -313,13 +316,16 @@ impl ScanContext {
     ) -> Result<BatchResult, EngineError> {
         let mut batch = self.batch(strategy);
         for plan in &plans {
-            batch.queue(plan.clone());
+            let mut whole = plan.clone();
+            Keep::whole(&self.inner.retention, &mut whole.options);
+            batch.queue(whole);
         }
         let started = Instant::now();
         match batch.release().await {
             Ok(result) => {
-                for ex in &result.exchanges {
-                    self.record_external_exchange(ex.clone()).await?;
+                // The exchanges are in the order of the plans.
+                for (ex, plan) in result.exchanges.iter().zip(&plans) {
+                    self.record_external_exchange(ex.clone(), &plan.options).await?;
                 }
                 Ok(result)
             }
@@ -344,7 +350,7 @@ impl ScanContext {
     ) -> Result<(), EngineError> {
         let mut rec = failed_exchange(None, 0, plan, err, took);
         rec.applied_payloads = applied_payloads;
-        self.record_external_exchange(rec).await
+        self.record_external_exchange(rec, &plan.options).await
     }
 
     /// Apply SessionSlot placements & DerivedFields to prepare a `RequestPlan` for a gate.
@@ -423,13 +429,14 @@ impl ScanContext {
         run_vars: &BTreeMap<String, String>,
     ) -> Result<ExchangeRecord, EngineError> {
         let mut attempted = None;
+        let options = base_plan.options.clone();
         let sent = self
             .try_send(base_plan, &applied_payloads, run_vars, &mut attempted)
             .await;
         match (sent, attempted) {
             (Ok(rec), _) => {
                 self.inner.completed.fetch_add(1, Ordering::Relaxed);
-                self.inner.sink.on_exchange(Arc::new(rec.clone())).await?;
+                self.store(rec.clone(), &options).await?;
                 Ok(rec)
             }
             (Err(err), Some((plan, started))) => {
@@ -532,7 +539,9 @@ impl ScanContext {
 
             // Execute on wire!
             *attempted = Some((plan.clone(), Some(Instant::now())));
-            let send_res = self.inner.engine.send(plan.clone()).await;
+            let mut whole = plan.clone();
+            Keep::whole(&self.inner.retention, &mut whole.options);
+            let send_res = self.inner.engine.send(whole).await;
 
             match send_res {
                 Err(err) => {
@@ -728,7 +737,23 @@ impl ScanContext {
         }
     }
 
-    pub async fn record_external_exchange(&self, mut rec: ExchangeRecord) -> Result<(), EngineError> {
+    /// Hands a record to the sink, reduced to what the job keeps.
+    async fn store(&self, mut rec: ExchangeRecord, options: &RequestOptions) -> Result<(), EngineError> {
+        Keep::new(&self.inner.retention, options).apply(&mut rec);
+        self.inner.sink.on_exchange(Arc::new(rec)).await
+    }
+
+    /// The bodies an exchange should have when it is sent past `send`, on a pinned connection.
+    pub(crate) fn want_whole(&self, options: &mut RequestOptions) {
+        Keep::whole(&self.inner.retention, options);
+    }
+
+    /// `options` are the ones that the request came with.
+    pub async fn record_external_exchange(
+        &self,
+        mut rec: ExchangeRecord,
+        options: &RequestOptions,
+    ) -> Result<(), EngineError> {
         rec.job_id = Some(self.inner.job_id);
         rec.sequence = self.inner.sequence.fetch_add(1, Ordering::Relaxed);
         let counter = match &rec.error {
@@ -737,7 +762,7 @@ impl ScanContext {
             Some(_) => &self.inner.failed,
         };
         counter.fetch_add(1, Ordering::Relaxed);
-        self.inner.sink.on_exchange(Arc::new(rec)).await
+        self.store(rec, options).await
     }
 
     async fn apply_health_decision(&self, decision: HealthDecision) {
@@ -1065,6 +1090,7 @@ pub async fn spawn_scan_job(
         triggers: spec.triggers.clone(),
         default_derived: spec.execution.default_derived_fields.clone(),
         safety_policy: spec.safety.clone(),
+        retention: spec.retention.clone(),
         state: Mutex::new((JobState::Running, None)),
         pause_notify: Notify::new(),
         cancelled: AtomicBool::new(false),
@@ -1249,6 +1275,7 @@ pub async fn spawn_scan_program(
         triggers: Vec::new(),
         default_derived: Vec::new(),
         safety_policy: config.safety,
+        retention: RetentionPolicy::default(),
         state: Mutex::new((JobState::Running, None)),
         pause_notify: Notify::new(),
         cancelled: AtomicBool::new(false),

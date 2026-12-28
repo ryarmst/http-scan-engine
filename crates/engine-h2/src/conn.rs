@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use chrono::Utc;
 use engine_core::{
-    compute_structure_hash, hash_header_names, normalize_content_type, BodyCollector, EngineError,
+    hash_header_names, normalize_content_type, BodyCollector, EngineError,
     ExchangeMetrics, HpackEncodingPolicy, HpackField, Http2Profile, ParseAnomaly, Protocol,
     PseudoHeader, RawHeader, RequestOptions, SentRequest, Target, TimingReport, WireRequest,
     WireResponse,
@@ -126,7 +126,7 @@ impl PendingStreamState {
                 let max_decoded = self.opts.max_decoded_body_bytes.unwrap_or(16 * 1024 * 1024);
                 BodyCollector::new(self.content_encoding.clone(), max_store, max_decoded)
             })
-            .finalize();
+            .finalize(self.content_type_norm.as_deref());
 
         let mut anomalies = self.anomalies;
         anomalies.extend(collected.anomalies);
@@ -163,8 +163,6 @@ impl PendingStreamState {
         };
 
         let header_names_hash = hash_header_names(&self.headers);
-        let structure_hash =
-            compute_structure_hash(self.content_type_norm.as_deref(), &collected.stored_body);
 
         let response = WireResponse {
             protocol: Protocol::Http2,
@@ -198,9 +196,10 @@ impl PendingStreamState {
             body_sha256: collected.metrics.sha256,
             body_simhash: collected.metrics.simhash,
             header_names_hash,
-            structure_hash,
+            structure_hash: collected.structure_hash,
             anomaly_count: response.anomalies.len() as u16,
             body_truncated: collected.truncated,
+            request_body_truncated: false,
         };
 
         Ok(H2ExchangeOutput {

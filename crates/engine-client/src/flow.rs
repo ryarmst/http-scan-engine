@@ -445,8 +445,10 @@ async fn run_step_list(
                     }
                     let conn = pinned.get_mut(alias).unwrap();
                     let started = Instant::now();
+                    let mut options = req_plan.options.clone();
+                    ctx.want_whole(&mut options);
                     let sent = conn
-                        .send(req_plan.request.clone(), req_plan.options.clone())
+                        .send(req_plan.request.clone(), options)
                         .await;
                     let r = match sent {
                         Ok(r) => r,
@@ -456,7 +458,7 @@ async fn run_step_list(
                             return Err(err);
                         }
                     };
-                    ctx.record_external_exchange(r.clone()).await?;
+                    ctx.record_external_exchange(r.clone(), &req_plan.options).await?;
                     r
                 } else {
                     ctx.send_with_run_vars(req_plan, run_vars).await?

@@ -10,6 +10,7 @@ pub mod job_runner;
 pub mod pinned;
 pub mod pool;
 pub mod rate;
+mod retention;
 pub mod safety;
 pub mod session;
 pub mod sinks;
@@ -27,6 +28,7 @@ pub use safety::{HealthDecision, HealthMonitor};
 pub use session::{header_placement, parse_set_cookie_pair, SessionSlotManager, SlotObserveOutcome};
 pub use sinks::{
     canonical_json_string, exchange_to_wasms_har, ChannelSink, ExchangeQueryFilter, ExchangeSink,
-    ExchangeSummaryRow, FanoutSink, HarSink, JsonlSink, MemorySink, RedactionNote, SqliteSink,
+    ExchangeSummary, ExchangeSummaryRow, FanoutSink, GroupField, HarSink, JsonlSink, MemorySink,
+    RedactionNote, SqliteSink, SummaryBucket, TruncationNote,
     WasmsHarExchange, WasmsRedactionRules,
 };
