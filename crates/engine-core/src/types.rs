@@ -10,8 +10,7 @@ use crate::EngineError;
 
 macro_rules! define_id {
     ($name:ident, $prefix:literal) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-        #[serde(transparent)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(pub Ulid);
 
         impl $name {
@@ -27,6 +26,30 @@ macro_rules! define_id {
         impl Default for $name {
             fn default() -> Self {
                 Self::new()
+            }
+        }
+
+        /// Written with its prefix, as everywhere else in the API.
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.collect_str(self)
+            }
+        }
+
+        /// Read with or without its prefix. Records from before had none.
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                String::deserialize(d)?.parse().map_err(serde::de::Error::custom)
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = EngineError;
+            fn from_str(s: &str) -> Result<Self, EngineError> {
+                let bare = s.strip_prefix(concat!($prefix, "_")).unwrap_or(s);
+                Ulid::from_string(bare)
+                    .map(Self)
+                    .map_err(|_| EngineError::InvalidTarget(format!("not a valid ID: {s}")))
             }
         }
 

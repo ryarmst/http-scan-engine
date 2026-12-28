@@ -238,6 +238,21 @@ end
     .await;
     assert_eq!(query_res["result"]["rows"].as_array().unwrap().len(), 3);
 
+    // Every call gives and takes the ID in the same form. Without the prefix it works too.
+    let job = rpc_call(&client, daemon_addr.port(), token, "jobs.get", json!({ "jobId": job_id })).await;
+    assert_eq!(job["result"]["job_id"], json!(job_id));
+    let bare = job_id.strip_prefix("job_").unwrap();
+    let same = rpc_call(&client, daemon_addr.port(), token, "results.query", json!({ "job_id": bare })).await;
+    assert_eq!(same["result"], query_res["result"]);
+    for (method, params) in [
+        ("results.query", json!({ "job_id": "job_01ARZ3NDEKTSV4RRFFQ69G5FAV" })),
+        ("results.summary", json!({ "jobId": "job_01ARZ3NDEKTSV4RRFFQ69G5FAV" })),
+        ("results.exportHar", json!({ "jobId": "not-an-id" })),
+    ] {
+        let unknown = rpc_call(&client, daemon_addr.port(), token, method, params).await;
+        assert!(unknown["error"]["message"].is_string(), "{method}: {unknown}");
+    }
+
     let sum_res = rpc_call(
         &client,
         daemon_addr.port(),
