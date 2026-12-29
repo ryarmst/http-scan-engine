@@ -31,7 +31,7 @@ use crate::rate::{
 };
 use crate::retention::Keep;
 use crate::safety::{HealthDecision, HealthMonitor};
-use crate::session::{dress, SessionSlotManager, SlotObserveOutcome};
+use crate::session::{check_origins, dress, dress_and_change, SessionSlotManager, SlotObserveOutcome};
 use crate::sinks::ExchangeSink;
 use crate::HttpEngine;
 
@@ -281,6 +281,7 @@ impl ScanContext {
             .await;
     }
 
+    /// See [`HttpEngine::connect`] about the scope.
     pub async fn connect(
         &self,
         target: &Target,
@@ -530,13 +531,15 @@ impl ScanContext {
                     let own = self
                         .inner
                         .slots
-                        .apply_slot(slot_id, &plan.target, plan.request, &mut mat_ctx)
+                        .apply_slot(slot_id, &plan.target, plan.request.clone(), &mut mat_ctx)
                         .await?;
-                    plan.request = own.request.clone();
                     session = Some(own);
                 }
             }
-            plan.request = insert(plan.request, payloads)?;
+            plan.request = match &session {
+                Some(own) => own.changed_by(&plan.target, plan.request, |r| insert(r, payloads))?,
+                None => insert(plan.request, payloads)?,
+            };
             let slot_gen = session.as_ref().map_or(0, |s| s.generation);
             let changed = !payloads.is_empty()
                 && session.is_some_and(|s| s.is_changed_in(&plan.target, &plan.request));
@@ -979,6 +982,7 @@ fn validate_job_spec(spec: &ScanJobSpec) -> Result<(), EngineError> {
         }
     }
     for slot in &spec.session_slots {
+        check_origins(&slot.placements)?;
         for c in &slot.suspect_expired {
             validate_criterion(c)?;
         }
@@ -1093,7 +1097,7 @@ fn with_payloads(
         return insert(plan.request.clone(), payloads);
     };
     let own = |r| dress(&slot.placements, &slot.cookies, &plan.target, r);
-    let request = insert(own(plan.request.clone())?, payloads)?;
+    let request = dress_and_change(&slot.placements, &slot.cookies, &plan.target, plan.request.clone(), |r| insert(r, payloads))?;
     if !slot.suspect_expired.is_empty() && slot.verify_session.is_none() && !payloads.is_empty() && own(request.clone())? != request {
         return Err(EngineError::Insertion(format!(
             "the payload changes a value of the session slot '{}', which needs verify_session to tell a refused payload from an expired session",

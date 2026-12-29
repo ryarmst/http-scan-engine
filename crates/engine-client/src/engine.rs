@@ -39,6 +39,9 @@ pub trait HttpEngine: Send + Sync {
         self.send(plan).await
     }
 
+    /// Opens a connection to send several requests on. The scope isn't checked here, because its patterns may name
+    /// paths, and there is no request yet. Every request on the connection is checked. If the application must not even
+    /// see a connection, check the first request before you call this, as flows do.
     async fn connect(
         &self,
         target: &Target,

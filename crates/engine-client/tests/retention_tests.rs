@@ -330,3 +330,21 @@ async fn a_program_follows_its_retention_policy() {
     handle.wait().await.unwrap();
     assert_eq!(sink.records_snapshot().iter().map(|r| body_len(r)).collect::<Vec<_>>(), [10]);
 }
+
+#[tokio::test]
+async fn the_secrets_of_a_request_can_be_left_out() {
+    let target = spawn_target().await;
+    // The trigger matches, which otherwise keeps everything.
+    let mut p = plan(&target, "/needle");
+    p.request = WireRequest::post("/needle?password=in-the-query")
+        .with_header("Authorization", "Basic in-a-header")
+        .with_header("Content-Type", "application/json")
+        .with_body("in-the-body");
+    p.options.capture_raw_wire = true;
+    let retention = RetentionPolicy { omit_request_secrets: true, store_raw_wire: RawWireRetention::Always, ..Default::default() };
+    let got = run(WorkloadSpec::Requests { items: vec![p] }, retention).await;
+    let stored = serde_json::to_string(&got["/needle"].request).unwrap();
+    assert!(!stored.contains("in-") && got["/needle"].request.raw_wire.is_none(), "{stored}");
+    assert!(stored.contains("/needle") && stored.contains("Authorization") && stored.contains("application/json"), "{stored}");
+    assert!(got["/needle"].metrics.request_body_truncated && got["/needle"].response.is_some());
+}

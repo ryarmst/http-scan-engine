@@ -48,7 +48,7 @@ fn applies(c: &SlotCookie, target: &Target, path: &str, now: f64) -> bool {
 pub(crate) fn cookies_for<'a>(cookies: &'a [SlotCookie], target: &Target, url: &str) -> Vec<&'a SlotCookie> {
     let (path, now) = (path_of(target, url), now());
     let mut list: Vec<_> = cookies.iter().filter(|c| applies(c, target, &path, now)).collect();
-    list.sort_by_key(|c| c.path.len());
+    list.sort_by_key(|c| (c.path.len(), bare(&c.domain).len(), !c.domain.starts_with('.')));
     list
 }
 

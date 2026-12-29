@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use engine_client::{ExchangeQueryFilter, ExchangeSink, HttpEngine, HttpEngineBuilder, SqliteSink};
 use engine_core::{
-    CombinatorMode, ExchangeRecord, FlowSpec, FlowStep, InsertionPoint, JobSnapshot, JobState, LocatorStep, LocatorScope,
+    CombinatorMode, ExchangeRecord, FlowSpec, FlowStep, InsertionPoint, JobSnapshot, JobState, LocatorStep, LocatorScope, DerivedField, DerivedFunction,
     PayloadSource, RatePolicy, RedirectPolicy, RequestPlan, SafetyClass, SafetyPolicy, ScanJobSpec, ScopeGuardrail,
     StepAction, SyncStrategy, Target, TemplateTarget, WireRequest, WorkloadSpec, SCAN_IR_VERSION,
 };
@@ -240,6 +240,26 @@ async fn the_address_that_counts_is_the_one_connected_to() {
         spec.payload_sets.insert("p".into(), PayloadSource::Inline { sha256: None, items: vec![sneaky.clone()] });
         let (snap, _) = run(spec).await;
         assert_eq!((lines(&reached), snap.completed), (Vec::<String>::new(), 0), "{kind}");
+        assert!(snap.blocked > 0, "{kind}: {snap:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_derived_field_cannot_lead_out_of_the_scope() {
+    let (target, seen) = server().await;
+    let derived = DerivedField {
+        target: InsertionPoint::simple("d", LocatorStep::RegexGroup { scope: LocatorScope::Target, pattern: "^/(.*)$".into(), group: 1 }),
+        function: DerivedFunction::RandomHex { bytes: 4 },
+    };
+    for strategy in [SyncStrategy::Concurrent { max_in_flight: 2 }, SyncStrategy::h1_last_byte_sync(), SyncStrategy::Http2SinglePacket { warm_ping: false, use_tcp_cork: false, final_frame_split_bytes: 1 }, SyncStrategy::Http3Burst] {
+        let kind = format!("{strategy:?}");
+        let mut item = get(&target, "/allowed");
+        item.derived_fields = vec![derived.clone()];
+        let work = WorkloadSpec::Batched { strategy, rounds: 1, round_delay: Duration::ZERO, setup: Vec::new(), items: vec![item], teardown: Vec::new() };
+        let mut spec = job(&target, work);
+        spec.safety.scope_allowlist = vec![format!("^{}/allowed$", target.origin_url())];
+        let (snap, _) = run(spec).await;
+        assert_eq!((lines(&seen), snap.completed), (Vec::<String>::new(), 0), "{kind}");
         assert!(snap.blocked > 0, "{kind}: {snap:?}");
     }
 }

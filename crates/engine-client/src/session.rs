@@ -45,15 +45,54 @@ pub(crate) fn dress(
     placements: &[SessionPlacement],
     cookies: &[SlotCookie],
     target: &Target,
-    mut req: WireRequest,
+    req: WireRequest,
 ) -> Result<WireRequest, EngineError> {
+    let req = place(placements, target, req)?;
+    let url = target.url_of(&req);
+    add_cookies(cookies, target, &url, req)
+}
+
+/// The same for a request that `change` puts payloads into afterwards. A payload can lead to another
+/// path, and the cookies are those for the path that the request ends up with.
+pub(crate) fn dress_and_change(
+    placements: &[SessionPlacement],
+    cookies: &[SlotCookie],
+    target: &Target,
+    req: WireRequest,
+    change: impl Fn(WireRequest) -> Result<WireRequest, EngineError>,
+) -> Result<WireRequest, EngineError> {
+    let placed = place(placements, target, req)?;
+    let before = target.url_of(&placed);
+    let sent = change(add_cookies(cookies, target, &before, placed.clone())?)?;
+    let after = target.url_of(&sent);
+    if after == before {
+        return Ok(sent);
+    }
+    change(add_cookies(cookies, target, &after, placed)?)
+}
+
+/// Placements for an origin that can't be read would never be used, and nothing would say so.
+pub(crate) fn check_origins(placements: &[SessionPlacement]) -> Result<(), EngineError> {
+    for origin in placements.iter().flat_map(|p| &p.origins) {
+        Target::from_url(origin).map_err(|e| {
+            EngineError::InvalidTarget(format!("the origin '{origin}' of a session placement can't be read: {e}"))
+        })?;
+    }
+    Ok(())
+}
+
+fn place(placements: &[SessionPlacement], target: &Target, mut req: WireRequest) -> Result<WireRequest, EngineError> {
     for p in placements {
         let mut to = p.origins.iter().filter_map(|o| Target::from_url(o).ok());
         if p.origins.is_empty() || to.any(|(t, _)| t.origin_url().eq_ignore_ascii_case(&target.origin_url())) {
             req = req.apply_insertions(&[(&p.target, &p.value)])?;
         }
     }
-    for c in cookies_for(cookies, target, &target.url_of(&req)) {
+    Ok(req)
+}
+
+fn add_cookies(cookies: &[SlotCookie], target: &Target, url: &str, mut req: WireRequest) -> Result<WireRequest, EngineError> {
+    for c in cookies_for(cookies, target, url) {
         let ip = InsertionPoint::simple(
             format!("slot-cookie-{}", c.name),
             LocatorStep::CookieValue { name: c.name.clone() },
@@ -72,6 +111,16 @@ pub struct WithSession {
 }
 
 impl WithSession {
+    /// `req` as it was before it got the session, with the session and then with `change`.
+    pub(crate) fn changed_by(
+        &self,
+        target: &Target,
+        req: WireRequest,
+        change: impl Fn(WireRequest) -> Result<WireRequest, EngineError>,
+    ) -> Result<WireRequest, EngineError> {
+        dress_and_change(&self.placements, &self.cookies, target, req, change)
+    }
+
     /// Whether `req` has another value where the slot put its own, because a payload changed it.
     /// Its response says nothing about the real session.
     pub fn is_changed_in(&self, target: &Target, req: &WireRequest) -> bool {
@@ -360,6 +409,7 @@ impl SessionSlotManager {
         let handle = self.slots.get(slot_id).ok_or_else(|| {
             EngineError::InvalidTarget(format!("unknown session_slot '{slot_id}'"))
         })?;
+        check_origins(update.placements.as_deref().unwrap_or_default())?;
 
         {
             let mut st = handle.state.lock().await;

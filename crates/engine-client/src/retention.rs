@@ -35,6 +35,9 @@ impl<'a> Keep<'a> {
 
     /// Reduces a record to what is stored.
     pub(crate) fn apply(&self, rec: &mut ExchangeRecord) {
+        if self.policy.omit_request_secrets {
+            omit_secrets(rec);
+        }
         let matched = !rec.trigger_hits.is_empty();
         if !(self.raw_wire || matched && self.policy.store_raw_wire == RawWireRetention::MatchedOnly) {
             rec.request.raw_wire = None;
@@ -54,6 +57,31 @@ impl<'a> Keep<'a> {
             let max = if binary { 0 } else { self.max_response_body_bytes };
             rec.metrics.body_truncated |= cut(&mut resp.body, max);
         }
+    }
+}
+
+/// Keeps where a request went, and nothing that it carried.
+fn omit_secrets(rec: &mut ExchangeRecord) {
+    let sent = &mut rec.request;
+    sent.raw_wire = None;
+    // A short password could be guessed from it.
+    sent.wire_sha256 = [0; 32];
+    for p in &mut rec.applied_payloads {
+        p.payload = Bytes::new();
+    }
+    match &mut sent.request {
+        WireRequest::Structured { target, headers, body, .. } => {
+            let end = target.iter().position(|b| matches!(b, b'?' | b'#')).unwrap_or(target.len());
+            *target = Bytes::copy_from_slice(&target[..end]);
+            for h in headers {
+                if !h.name_eq_ignore_ascii_case(b"host") && !h.name_eq_ignore_ascii_case(b"content-type") {
+                    h.value = Bytes::new();
+                }
+            }
+            rec.metrics.request_body_truncated |= cut(body, 0);
+        }
+        WireRequest::RawBytes { bytes } => rec.metrics.request_body_truncated |= cut(bytes, 0),
+        WireRequest::RawFrames { frames } => frames.clear(),
     }
 }
 

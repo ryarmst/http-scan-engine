@@ -116,6 +116,8 @@ A redirect that would leave the scope isn't followed. The job keeps the response
 
 The engine puts the session into a request first, then the payloads, then the derived fields, so a payload can replace or change a token. The answer to such a request says nothing about the real session. If it matches `suspect_expired`, the engine runs `verify_session` with the unchanged session before it pauses the slot, and it ignores cookies that the answer sets. A job that changes a session value and has `suspect_expired` but no `verify_session` is refused.
 
+The cookies are those for the address that the request ends up with, also if a payload changes the path. With `RedirectPolicy::Follow`, a slot only sees the last response, so it misses cookies that a redirect sets. A job that needs them shouldn't follow redirects. The engine has no list of public suffixes, so `shop.co.uk` can set a cookie for all of `.co.uk`. It is still sent only to hosts that the job may connect to.
+
 ### Settings of a Job
 
 `execution` applies to everything a job sends, including scripts, pinned connections and session checks. A setting of the request itself comes first.
@@ -237,11 +239,15 @@ pub struct RetentionPolicy {
     pub store_raw_wire: RawWireRetention,      // Never | MatchedOnly | Always
     /// Never truncate or drop bodies of exchanges that hit any trigger.
     pub preserve_pinned_full: bool,            // Default: true
+    /// Keep of a request only its method, its path without the query, and the names of its headers.
+    pub omit_request_secrets: bool,            // Default: false
 }
 ```
 
 The policy applies only to the stored record. **Triggers, extractors, hashes, sizes and counts use the whole body.** Triggers, extractors and `structure_hash` get at most `max_decoded_body_bytes` of it. Each request in progress can need that much memory, so lower the limit for jobs with high concurrency against large downloads.
 
 A request's own `max_response_body_bytes`, `max_decoded_body_bytes` and `capture_raw_wire` go before the policy. The cap on request bodies doesn't apply to raw requests, which are kept as they were sent. Triggers aren't checked for requests that are released together or sent on a pinned connection, so those are cut like any other.
+
+`omit_request_secrets` is for requests that contain passwords, such as those that sign a user in. It goes before everything else here, `capture_raw_wire` and `preserve_pinned_full` included. The values of `Host` and `Content-Type` stay. The response is stored as usual, and usually holds the new session.
 
 A body is cut up to three bytes earlier if the limit would split a UTF-8 character. A record that was cut says so in `body_truncated` or `request_body_truncated`. The HAR export lists it in `truncated`, with the original size and hash.

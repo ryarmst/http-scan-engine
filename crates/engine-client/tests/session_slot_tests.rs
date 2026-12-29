@@ -8,7 +8,7 @@ use std::time::Duration;
 use engine_client::{header_placement, HttpEngine, HttpEngineBuilder, JobHandle, MemorySink, SqliteSink};
 use engine_core::{
     CombinatorMode, Criterion, CriterionKind, EngineEvent, ExecutionPolicy, FlowSpec, FlowStep, InsertionPoint, JobState,
-    LocatorStep, PayloadSource, ProxyConfig, RatePolicy, RequestPlan, SafetyPolicy, ScanJobSpec, SessionPlacement,
+    LocatorScope, LocatorStep, PayloadSource, ProxyConfig, RatePolicy, RequestPlan, SafetyPolicy, ScanJobSpec, SessionPlacement,
     SessionSlotSpec, SessionSlotUpdate, SessionVerifyCheck, SlotConnectionAffinity, SlotCookie, StepAction,
     SyncStrategy, Target, TemplateTarget, WireRequest, WorkloadSpec, SCAN_IR_VERSION,
 };
@@ -174,6 +174,47 @@ async fn a_payload_can_change_a_part_of_the_session() {
     run(fuzz(alice, get(&target, "/"), point, &["x"])).await;
     let sent = seen.lock().unwrap()[0].clone();
     assert!(sent.contains("a=1x; b=2"), "{sent}");
+}
+
+#[tokio::test]
+async fn a_payload_that_changes_the_path_gets_the_cookies_of_that_path() {
+    let (target, seen) = server(|_| (200, "Set-Cookie: site=new; Path=/\r\n".into())).await;
+    let mut alice = slot(Vec::new());
+    alice.cookies = vec![cookie("site", "1"), SlotCookie { path: "/shop".into(), ..cookie("shop", "2") }, SlotCookie { path: "/admin".into(), ..cookie("admin", "3") }];
+    // Without verify_session, a payload that changes the session is refused. This one doesn't.
+    alice.suspect_expired = status("$statusCode == 401");
+    let point = InsertionPoint::simple("p", LocatorStep::RegexGroup { scope: LocatorScope::Target, pattern: "^/([^/]+)/".into(), group: 1 });
+    let spec = fuzz(alice, get(&target, "/shop/x"), point, &["admin", "shop", "other"]);
+    let built = HttpEngineBuilder::new().build().unwrap().expand_job(&spec).await.unwrap();
+    assert!(format!("{:?}", built.requests[0].request).contains("site=1; admin=3"), "{:?}", built.requests[0].request);
+    let (handle, _) = run(spec).await;
+    let sent = seen.lock().unwrap().join("\n");
+    let cookies: Vec<_> = sent.lines().filter(|l| l.to_ascii_lowercase().starts_with("cookie:")).map(|l| l[7..].trim().to_string()).collect();
+    assert_eq!(cookies, ["site=1; admin=3", "site=new; shop=2", "site=new"]);
+    assert_eq!(handle.session_slot("alice").await.unwrap().cookies.iter().find(|c| c.name == "site").unwrap().value, "new");
+}
+
+#[tokio::test]
+async fn of_two_cookies_with_one_name_the_one_for_the_host_wins() {
+    let (target, seen) = server(|_| (200, String::new())).await;
+    let mut alice = slot(Vec::new());
+    alice.cookies = vec![cookie("a", "host"), SlotCookie { domain: ".127.0.0.1".into(), ..cookie("a", "wide") }];
+    run(job(alice, WorkloadSpec::Requests { items: vec![get(&target, "/")] })).await;
+    let sent = seen.lock().unwrap()[0].clone();
+    assert!(sent.contains("a=host") && !sent.contains("wide"), "{sent}");
+}
+
+#[tokio::test]
+async fn a_placement_for_an_unreadable_origin_is_refused() {
+    let (target, _) = server(|_| (200, String::new())).await;
+    let bad = || SessionPlacement { origins: vec!["api.shop.example".into()], ..place(LocatorStep::HeaderValue { name: "X".into(), occurrence: None }, "1") };
+    let engine = HttpEngineBuilder::new().build().unwrap();
+    let work = || WorkloadSpec::Requests { items: vec![get(&target, "/")] };
+    let refused = engine.start_job(job(slot(vec![bad()]), work()), Arc::new(MemorySink::new())).await.err().unwrap();
+    assert!(refused.to_string().contains("api.shop.example"), "{refused}");
+    let (handle, _) = run(job(slot(Vec::new()), work())).await;
+    let update = SessionSlotUpdate { placements: Some(vec![bad()]), ..Default::default() };
+    assert!(handle.update_session_slot("alice", update, true).await.is_err());
 }
 
 /// Accepts one token, and answers every request with a cookie that has the path as its value.
