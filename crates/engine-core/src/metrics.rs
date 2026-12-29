@@ -100,6 +100,9 @@ pub struct ExchangeMetrics {
     pub protocol: Protocol,
     pub connection_reused: bool,
     pub redirect_location: Option<String>,
+    /// Why the engine didn't follow the redirect, although it was asked to.
+    #[serde(default)]
+    pub redirect_refused: Option<String>,
     pub content_type: Option<String>,
     pub content_encoding: Option<String>,
 
@@ -137,6 +140,7 @@ impl Default for ExchangeMetrics {
             protocol: Protocol::Http1_1,
             connection_reused: false,
             redirect_location: None,
+            redirect_refused: None,
             content_type: None,
             content_encoding: None,
             timings: TimingReport::default(),

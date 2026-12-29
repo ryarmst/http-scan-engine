@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 use url::Url;
 
-use crate::EngineError;
+use crate::{EngineError, WireRequest};
 
 macro_rules! define_id {
     ($name:ident, $prefix:literal) => {
@@ -236,6 +236,24 @@ impl Target {
     /// Full origin URL (`scheme://host[:port]`).
     pub fn origin_url(&self) -> String {
         format!("{}://{}", self.scheme.as_str(), self.host_header_value())
+    }
+
+    /// The address of a request that goes to this target. If its request line holds a full URL,
+    /// only the path counts, because the engine connects to this target anyway.
+    pub fn url_of(&self, request: &WireRequest) -> String {
+        let line = String::from_utf8_lossy(request.target_bytes().unwrap_or(b"/"));
+        let full = ["http://", "https://"]
+            .iter()
+            .find(|s| line.get(..s.len()).is_some_and(|l| l.eq_ignore_ascii_case(s)));
+        let path = match full {
+            Some(scheme) => {
+                let rest = &line[scheme.len()..];
+                &rest[rest.find(['/', '?', '#']).unwrap_or(rest.len())..]
+            }
+            None => &line,
+        };
+        let slash = if path.starts_with('/') { "" } else { "/" };
+        format!("{}{slash}{path}", self.origin_url())
     }
 }
 

@@ -50,7 +50,7 @@ Automated scans can inadvertently overload an application server, trip rate limi
 | **Rate-Limit (`429` / `Retry-After`) & Engine-Wide Budgets** | HTTP `429` count + `Retry-After` header parsing, plus **engine-wide keyed `RateBudget`s** spanning concurrent jobs (keyed by `Host`, `SessionSlot`, `Global`, or custom key — seeded from WASMS `Control.rateLimits`). | On `429`: respect `Retry-After` cooldown or step down RPS; `>= 5` `429`s in 30s → **Throttle / Pause**. | Prevents multiple concurrent jobs from collectively exceeding a host or per-user rate limit. |
 | **Session Expiry Verification** | Slot `suspect_expired` `Criterion` + single-flight `verify_session` check | Only pauses the specific **`SessionSlot`** if `verify_session` fails (or if no verifier is configured). | Prevents expected `401`/`403` authorization denials from falsely pausing an authorization-matrix scan. |
 | **Custom `blockSignature` Triggers** | Unified WASMS `Criterion` (`simple`, `regex`, `jsonpath`, `xpath`) | Configurable per rule: `TagOnly`, `PinEvidence`, `Throttle`, `Pause`, `Abort`. | Supports HTTP 200 GraphQL/JSON WAF denials as well as status/header blocks. |
-| **Scope Allowlist, Excludes & Safety Classes** | `scope_allowlist` (required match when non-empty) + `scope_excludes` + `SafetyClass` ceiling (`max_safety_class`). | Any out-of-scope URL (including **every redirect hop**) or request above `max_safety_class` → **Refused before socket write**. | Defense-in-depth enforcement of WASMS ADR 0017 (`TargetScope` + `Interaction.safety`). |
+| **Scope Allowlist, Excludes & Safety Classes** | `scope_allowlist` (required match when non-empty) + `scope_excludes` + `SafetyClass` ceiling (`max_safety_class`). | Any out-of-scope URL or request above `max_safety_class` → **Refused before socket write**. | Defense-in-depth enforcement of WASMS ADR 0017 (`TargetScope` + `Interaction.safety`). |
 
 ### 1.3 Pause, In-Flight & Retry Semantics
 
@@ -104,6 +104,14 @@ pub struct LatencyDriftRule {
 }
 ```
 
+### What the Scope Check Looks At
+
+The engine compares the patterns with the address it connects to, followed by the path of the request line. If the request line holds a full URL, its host doesn't count. The check holds for everything a job sends: requests, templates, batches, pinned connections, flow steps, scripts, session checks and every redirect hop. WebSocket connections and single sends are held to the limit that the engine was built with.
+
+The patterns see an address as it is written. The engine doesn't decode paths, so `/%61dmin` doesn't match an exclusion of `/admin`. A client that has rules about paths can get the finished requests of a job from `jobs.expand` and check them before it starts the job.
+
+A redirect that would leave the scope isn't followed. The job keeps the response, and `metrics.redirect_refused` says why. After a redirect to another host, the engine sends only `Accept`, `Accept-Encoding`, `Accept-Language` and `User-Agent`, unless `preserve_auth_cross_origin` is set. `307` and `308` repeat the method and the body. Other redirects become a `GET`.
+
 ### Reused Connections
 
 The engine keeps connections open and reuses them. Before it reuses an idle HTTP/1.1 connection, it checks that the server hasn't closed it and that no unread data is waiting. Otherwise it opens a new one. TLS messages without data, such as session tickets, don't count.
@@ -132,6 +140,7 @@ pub struct ExchangeMetrics {
     pub protocol: Protocol,
     pub connection_reused: bool,
     pub redirect_location: Option<String>,
+    pub redirect_refused: Option<String>,     // Why a redirect was not followed, although it was asked for
     pub content_type: Option<String>,          // Normalized media type (e.g. "application/json")
     pub content_encoding: Option<String>,      // e.g. "gzip", "br", "zstd"
 

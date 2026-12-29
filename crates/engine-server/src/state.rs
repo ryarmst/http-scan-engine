@@ -156,7 +156,8 @@ pub struct ManagedSession {
     pub session_id: String,
     pub job_id: JobId,
     pub name: String,
-    pub guardrail: ScopeGuardrail,
+    /// Held to the limits of the session.
+    engine: DefaultHttpEngine,
     pub sequence: AtomicU64,
     pub completed: AtomicU64,
 }
@@ -383,7 +384,7 @@ impl ServerState {
             session_id: session_id.clone(),
             job_id,
             name,
-            guardrail,
+            engine: self.engine.within(guardrail),
             sequence: AtomicU64::new(0),
             completed: AtomicU64::new(0),
         });
@@ -417,15 +418,12 @@ impl ServerState {
             .cloned()
             .ok_or_else(|| EngineError::InvalidTarget(format!("session not found: {session_id}")))?;
 
-        let url = plan.effective_url();
-        sess.guardrail
-            .check_url_and_safety(&url, plan.options.safety_class)?;
         self.engine
             .rate_budgets()
             .acquire(&plan.target.host, plan.options.session_slot.as_deref())
             .await;
 
-        let mut rec = self.engine.send(plan).await?;
+        let mut rec = sess.engine.send(plan).await?;
         rec.job_id = Some(sess.job_id);
         rec.sequence = sess.sequence.fetch_add(1, Ordering::Relaxed);
         sess.completed.fetch_add(1, Ordering::Relaxed);
@@ -454,12 +452,7 @@ impl ServerState {
             .cloned()
             .ok_or_else(|| EngineError::InvalidTarget(format!("session not found: {session_id}")))?;
 
-        for item in &items {
-            sess.guardrail
-                .check_url_and_safety(&item.effective_url(), item.options.safety_class)?;
-        }
-
-        let mut gate = self.engine.batch(strategy);
+        let mut gate = sess.engine.batch(strategy);
         for item in items {
             gate.queue(item);
         }

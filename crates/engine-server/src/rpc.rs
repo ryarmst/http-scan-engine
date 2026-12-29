@@ -200,6 +200,16 @@ async fn dispatch_rpc(
             Ok(json!({ "jobId": job_id, "status": status }))
         }
 
+        "jobs.expand" => {
+            #[derive(Deserialize)]
+            struct P {
+                spec: ScanJobSpec,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let built = state.engine.expand_job(&p.spec).await.map_err(engine_err)?;
+            Ok(json!(built))
+        }
+
         "jobs.list" => {
             let jobs = state.list_jobs().await;
             Ok(json!({ "jobs": jobs }))

@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use regex::Regex;
@@ -676,20 +677,9 @@ impl RequestPlan {
         self
     }
 
-    /// Reconstruct the effective full URL for scope allowlist/exclude checks.
+    /// The address that this request goes to, for the scope check and to resolve redirects.
     pub fn effective_url(&self) -> String {
-        let path = self
-            .request
-            .target_bytes()
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_else(|| "/".to_string());
-        if path.starts_with("http://") || path.starts_with("https://") {
-            path
-        } else if path.starts_with('/') {
-            format!("{}{}", self.target.origin_url(), path)
-        } else {
-            format!("{}/{}", self.target.origin_url(), path)
-        }
+        self.target.url_of(&self.request)
     }
 }
 
@@ -770,6 +760,8 @@ pub struct ScopeGuardrail {
     allowlist: Vec<Regex>,
     excludes: Vec<Regex>,
     max_safety_class: SafetyClass,
+    /// A wider limit that also applies.
+    outer: Option<Arc<ScopeGuardrail>>,
 }
 
 impl Default for ScopeGuardrail {
@@ -778,6 +770,7 @@ impl Default for ScopeGuardrail {
             allowlist: Vec::new(),
             excludes: Vec::new(),
             max_safety_class: SafetyClass::ExternalSideEffect,
+            outer: None,
         }
     }
 }
@@ -800,7 +793,17 @@ impl ScopeGuardrail {
             allowlist,
             excludes,
             max_safety_class,
+            outer: None,
         })
+    }
+
+    /// This limit, for something that is also held to `outer`.
+    pub fn within(self, outer: ScopeGuardrail) -> Self {
+        let outer = match self.outer {
+            Some(own) => Arc::unwrap_or_clone(own).within(outer),
+            None => outer,
+        };
+        Self { outer: Some(Arc::new(outer)), ..self }
     }
 
     pub fn check_url_and_safety(
@@ -826,6 +829,6 @@ impl ScopeGuardrail {
                 reason: format!("URL matched scope_excludes pattern '{}'", re.as_str()),
             });
         }
-        Ok(())
+        self.outer.as_ref().map_or(Ok(()), |o| o.check_url_and_safety(url, safety_class))
     }
 }

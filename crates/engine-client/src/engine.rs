@@ -3,9 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use engine_core::{
     apply_derived_fields, ConnectOptions, ConnectionId, ConnectionMetadata, EngineError,
-    ExchangeId, ExchangeRecord, MaterializeContext, Protocol, ProtocolPreference, RateBudget,
+    ExchangeId, ExchangeRecord, FixupPolicy, MaterializeContext, Protocol, ProtocolPreference, RateBudget,
     RedirectPolicy, RequestPlan, SafetyClass, ScanJobSpec, Scheme, ScopeGuardrail, SyncStrategy,
     Target, WireRequest,
 };
@@ -14,11 +15,12 @@ use engine_h2::{H2ConnTimings, H2Connection};
 use engine_h3::{H3ConnTimings, QuinnH3Connection};
 use engine_transport::{RustlsConnector, TlsConnector, TransportConnector};
 use engine_ws::{WsConnectOptions, WsSession};
+use url::Url;
 
 use crate::batch::{DefaultRequestBatch, RequestBatch};
 use crate::hooks::{EngineHook, RequestContext, WireDirection};
 use crate::job_runner::{
-    spawn_scan_job, spawn_scan_program, JobHandle, ProgramJobConfig, ScanProgram,
+    expand_job, spawn_scan_job, spawn_scan_program, ExpandedJob, JobHandle, ProgramJobConfig, ScanProgram,
 };
 use crate::pinned::{
     H1PinnedConnection, H2PinnedConnection, H3PinnedConnection, PinnedConnection,
@@ -151,10 +153,10 @@ impl HttpEngineBuilder {
                 ),
                 rate_budgets: RateBudgetManager::new(),
                 payload_store: PayloadStore::new(),
-                guardrail: self.guardrail,
                 hooks: self.hooks,
                 seq: AtomicU64::new(0),
             }),
+            guardrail: self.guardrail,
         })
     }
 }
@@ -164,7 +166,6 @@ struct EngineInner {
     pool: ConnectionPool,
     rate_budgets: RateBudgetManager,
     payload_store: PayloadStore,
-    guardrail: ScopeGuardrail,
     hooks: Vec<Arc<dyn EngineHook>>,
     seq: AtomicU64,
 }
@@ -172,9 +173,24 @@ struct EngineInner {
 #[derive(Clone)]
 pub struct DefaultHttpEngine {
     inner: Arc<EngineInner>,
+    /// Holds for everything that is sent through this handle.
+    guardrail: ScopeGuardrail,
 }
 
 impl DefaultHttpEngine {
+    /// The same engine with another limit. The limits that it has already stay.
+    pub fn within(&self, limit: ScopeGuardrail) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            guardrail: limit.within(self.guardrail.clone()),
+        }
+    }
+
+    /// Builds the requests of a job without sending them.
+    pub async fn expand_job(&self, spec: &ScanJobSpec) -> Result<ExpandedJob, EngineError> {
+        expand_job(spec, &self.inner.payload_store).await
+    }
+
     /// Configure engine-wide keyed rate budgets shared across all concurrent jobs.
     pub async fn set_rate_budgets(&self, budgets: Vec<RateBudget>) {
         self.inner.rate_budgets.set_budgets(budgets).await;
@@ -196,12 +212,6 @@ impl DefaultHttpEngine {
     ) -> Result<ExchangeRecord, EngineError> {
         let effective_proto = plan.options.protocol.unwrap_or(plan.target.protocol);
 
-        // Enforce scope allowlist/excludes + SafetyClass ceiling pre-send.
-        let url = plan.effective_url();
-        self.inner
-            .guardrail
-            .check_url_and_safety(&url, plan.options.safety_class)?;
-
         // Materialize post-insertion derived fields if present.
         let mut materialized_req = if plan.derived_fields.is_empty() {
             plan.request.clone()
@@ -215,6 +225,8 @@ impl DefaultHttpEngine {
         if let Some(fp) = &plan.options.client_fingerprint {
             materialized_req.apply_header_order(&fp.default_header_order);
         }
+        self.guardrail
+            .check_url_and_safety(&plan.target.url_of(&materialized_req), plan.options.safety_class)?;
 
         let mut dial_target = plan.target.clone();
         dial_target.protocol = effective_proto;
@@ -583,45 +595,23 @@ impl HttpEngine for DefaultHttpEngine {
                 return Ok(record);
             }
 
-            let Some(location) = &record.metrics.redirect_location else {
+            let Some(location) = record.metrics.redirect_location.clone() else {
                 return Ok(record);
             };
-
-            let next_url = resolve_redirect_url(&current_plan.effective_url(), location)?;
-            let (next_target, next_req_target) = Target::from_url(&next_url)?;
-
-            let same_origin = next_target.scheme == current_plan.target.scheme
-                && next_target.host.eq_ignore_ascii_case(&current_plan.target.host)
-                && next_target.port == current_plan.target.port;
-            let preserve_auth = match current_plan.options.redirects {
-                RedirectPolicy::Follow {
-                    preserve_auth_cross_origin,
-                    ..
-                } => preserve_auth_cross_origin,
-                RedirectPolicy::FollowNone => false,
-            };
-
-            let mut next_req = WireRequest::get(next_req_target);
-            if let WireRequest::Structured { headers, .. } = &current_plan.request {
-                for h in headers {
-                    if h.name_eq_ignore_ascii_case(b"host")
-                        || h.name_eq_ignore_ascii_case(b"content-length")
-                    {
-                        continue;
-                    }
-                    if !same_origin
-                        && !preserve_auth
-                        && (h.name_eq_ignore_ascii_case(b"authorization")
-                            || h.name_eq_ignore_ascii_case(b"cookie"))
-                    {
-                        continue;
-                    }
-                    next_req = next_req.with_header(h.name.clone(), h.value.clone());
+            let next = redirected(&current_plan, status, &location).and_then(|next| {
+                self.guardrail
+                    .check_url_and_safety(&next.effective_url(), next.options.safety_class)?;
+                Ok(next)
+            });
+            current_plan = match next {
+                Ok(next) => next,
+                // This response is an answer, so it is worth more than the error.
+                Err(e) => {
+                    let mut record = record;
+                    record.metrics.redirect_refused = Some(e.to_string());
+                    return Ok(record);
                 }
-            }
-
-            current_plan.target = next_target;
-            current_plan.request = next_req;
+            };
             hops += 1;
         }
     }
@@ -655,7 +645,7 @@ impl HttpEngine for DefaultHttpEngine {
                 h3,
                 meta,
                 conn_timings,
-                self.inner.guardrail.clone(),
+                self.guardrail.clone(),
             )));
         }
 
@@ -685,7 +675,7 @@ impl HttpEngine for DefaultHttpEngine {
                     h2,
                     meta,
                     conn_timings,
-                    self.inner.guardrail.clone(),
+                    self.guardrail.clone(),
                 )))
             }
             _ => {
@@ -701,7 +691,7 @@ impl HttpEngine for DefaultHttpEngine {
                     h1,
                     meta,
                     conn_timings,
-                    self.inner.guardrail.clone(),
+                    self.guardrail.clone(),
                 )))
             }
         }
@@ -720,8 +710,7 @@ impl HttpEngine for DefaultHttpEngine {
         } else {
             format!("{}/{}", target.origin_url(), req_path)
         };
-        self.inner
-            .guardrail
+        self.guardrail
             .check_url_and_safety(&full_url, SafetyClass::Safe)?;
 
         let mut h1_target = target.clone();
@@ -749,7 +738,7 @@ impl HttpEngine for DefaultHttpEngine {
             strategy,
             self.clone(),
             self.inner.connector.clone(),
-            self.inner.guardrail.clone(),
+            self.guardrail.clone(),
         ))
     }
 
@@ -800,14 +789,50 @@ fn resend_after(plan: &RequestPlan, err: EngineError) -> Result<bool, EngineErro
     }
 }
 
-fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String, EngineError> {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        return Ok(location.to_string());
-    }
-    let (base_target, _) = Target::from_url(base_url)?;
-    if location.starts_with('/') {
-        Ok(format!("{}{}", base_target.origin_url(), location))
+/// The only headers that another host gets after a redirect. Any other could be a credential.
+const FOR_ANY_HOST: [&[u8]; 4] = [b"accept", b"accept-encoding", b"accept-language", b"user-agent"];
+
+/// The request that a browser sends after a redirect.
+fn redirected(plan: &RequestPlan, status: u16, location: &str) -> Result<RequestPlan, EngineError> {
+    let bad = |e: url::ParseError| EngineError::InvalidTarget(format!("redirect to {location}: {e}"));
+    let to = Url::parse(&plan.effective_url()).and_then(|base| base.join(location)).map_err(bad)?;
+    let (mut target, path) = Target::from_url(to.as_str())?;
+    let same_origin = target.scheme == plan.target.scheme
+        && target.host.eq_ignore_ascii_case(&plan.target.host)
+        && target.port == plan.target.port;
+    if same_origin {
+        target = plan.target.clone();
     } else {
-        Ok(format!("{}/{}", base_target.origin_url(), location))
+        target.protocol = plan.target.protocol;
     }
+
+    let WireRequest::Structured { method, version, headers, body, fixups, .. } = &plan.request else {
+        return Err(EngineError::InvalidTarget("a raw request can't be redirected".into()));
+    };
+    let repeat = matches!(status, 307 | 308) || matches!(&method[..], b"GET" | b"HEAD");
+    let keep_all = same_origin
+        || matches!(plan.options.redirects, RedirectPolicy::Follow { preserve_auth_cross_origin: true, .. });
+    let headers = headers
+        .iter()
+        .filter(|h| {
+            let is = |name: &[u8]| h.name_eq_ignore_ascii_case(name);
+            let of_body = h.name.to_ascii_lowercase().starts_with(b"content-") || is(b"transfer-encoding");
+            !is(b"host") && if of_body { repeat } else { keep_all || FOR_ANY_HOST.iter().any(|n| is(n)) }
+        })
+        .cloned()
+        .collect();
+    Ok(RequestPlan {
+        target,
+        request: WireRequest::Structured {
+            method: if repeat { method.clone() } else { Bytes::from_static(b"GET") },
+            target: path,
+            version: version.clone(),
+            headers,
+            body: if repeat { body.clone() } else { Bytes::new() },
+            fixups: FixupPolicy { inject_host_if_missing: true, ..fixups.clone() },
+        },
+        derived_fields: if keep_all { plan.derived_fields.clone() } else { Vec::new() },
+        options: plan.options.clone(),
+        attribution: plan.attribution.clone(),
+    })
 }

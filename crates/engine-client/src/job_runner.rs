@@ -18,6 +18,7 @@ use engine_core::{
     TriggerHit, TriggerRule, WorkloadSpec,
 };
 use sha2::{Digest, Sha256};
+use serde::Serialize;
 use tokio::sync::{broadcast, Mutex, Notify};
 use tokio::task::JoinSet;
 
@@ -287,6 +288,13 @@ impl ScanContext {
     ) -> Result<Box<dyn PinnedConnection>, EngineError> {
         self.checkpoint().await?;
         self.inner.engine.connect(target, opts).await
+    }
+
+    /// Whether the job may send this. It is checked before a connection is opened for it.
+    pub(crate) fn check(&self, plan: &RequestPlan) -> Result<(), EngineError> {
+        self.inner
+            .guardrail
+            .check_url_and_safety(&plan.effective_url(), plan.options.safety_class)
     }
 
     pub fn batch(&self, strategy: SyncStrategy) -> Box<dyn RequestBatch> {
@@ -1010,26 +1018,38 @@ async fn resolve_payload_sets(
     Ok(out)
 }
 
-/// Spawn a declarative `ScanJobSpec` asynchronously and return its `JobHandle`.
-pub async fn spawn_scan_job(
-    engine: DefaultHttpEngine,
-    rate_budgets: RateBudgetManager,
-    payload_store: PayloadStore,
-    spec: ScanJobSpec,
-    sink: Arc<dyn ExchangeSink>,
-) -> Result<JobHandle, EngineError> {
-    validate_job_spec(&spec)?;
-    let resolved_payloads = resolve_payload_sets(&spec, &payload_store).await?;
+/// The requests of a job as they are sent, except for what session slots, derived fields and default
+/// fields add when a request's turn comes.
+#[derive(Clone, Debug, Serialize)]
+pub struct ExpandedJob {
+    /// In the order in which the job sends them. `attribution.payload_index` has the payload.
+    pub requests: Vec<RequestPlan>,
+    pub skipped_targets: Vec<SkippedTarget>,
+}
 
-    let guardrail = ScopeGuardrail::new(
-        &spec.safety.scope_allowlist,
-        &spec.safety.scope_excludes,
-        spec.safety.max_safety_class,
-    )?;
+/// Builds the requests of a job without sending them, so that a client can check them first.
+pub(crate) async fn expand_job(spec: &ScanJobSpec, payload_store: &PayloadStore) -> Result<ExpandedJob, EngineError> {
+    validate_job_spec(spec)?;
+    let payloads = resolve_payload_sets(spec, payload_store).await?;
+    let (plans, skipped_targets) = expand_workload(spec, &payloads)?;
+    let plans = plans.ok_or_else(|| {
+        EngineError::InvalidTarget("only requests and templates are known before the job runs".into())
+    })?;
+    Ok(ExpandedJob {
+        requests: plans.into_iter().map(|(plan, _)| plan).collect(),
+        skipped_targets,
+    })
+}
 
-    // Built before the job starts, so that a template which can't be filled is refused here.
+type BuiltPlans = Vec<(RequestPlan, Vec<AppliedPayload>)>;
+
+/// `None` for a workload whose requests depend on responses.
+fn expand_workload(
+    spec: &ScanJobSpec,
+    resolved_payloads: &BTreeMap<String, Vec<String>>,
+) -> Result<(Option<BuiltPlans>, Vec<SkippedTarget>), EngineError> {
     let mut skipped_targets = Vec::new();
-    let mut plans = match &spec.workload {
+    let plans = match &spec.workload {
         WorkloadSpec::Requests { items } => {
             Some(items.iter().cloned().map(|p| (p, Vec::new())).collect())
         }
@@ -1046,12 +1066,12 @@ pub async fn spawn_scan_job(
                 payload_set_refs: payload_set_refs.clone(),
                 attack_mode: *attack_mode,
             };
-            Some(expand_target(&target, &resolved_payloads, baseline.as_ref())?)
+            Some(expand_target(&target, resolved_payloads, baseline.as_ref())?)
         }
         WorkloadSpec::MultiTemplated { targets, baseline } => {
             let mut plans = Vec::new();
             for (index, target) in targets.iter().enumerate() {
-                match expand_target(target, &resolved_payloads, baseline.as_ref()) {
+                match expand_target(target, resolved_payloads, baseline.as_ref()) {
                     Ok(more) => plans.extend(more),
                     Err(e) => skipped_targets.push(SkippedTarget {
                         index,
@@ -1080,6 +1100,30 @@ pub async fn spawn_scan_job(
         }
         _ => None,
     };
+    Ok((plans, skipped_targets))
+}
+
+/// Spawn a declarative `ScanJobSpec` asynchronously and return its `JobHandle`.
+pub async fn spawn_scan_job(
+    engine: DefaultHttpEngine,
+    rate_budgets: RateBudgetManager,
+    payload_store: PayloadStore,
+    spec: ScanJobSpec,
+    sink: Arc<dyn ExchangeSink>,
+) -> Result<JobHandle, EngineError> {
+    validate_job_spec(&spec)?;
+    let resolved_payloads = resolve_payload_sets(&spec, &payload_store).await?;
+
+    let guardrail = ScopeGuardrail::new(
+        &spec.safety.scope_allowlist,
+        &spec.safety.scope_excludes,
+        spec.safety.max_safety_class,
+    )?;
+    // Also holds for what a job sends without asking here first, such as redirects and session checks.
+    let engine = engine.within(guardrail.clone());
+
+    // Built before the job starts, so that a template which can't be filled is refused here.
+    let (mut plans, skipped_targets) = expand_workload(&spec, &resolved_payloads)?;
 
     let job_id = spec.job_id.unwrap_or_default();
     let (events_tx, _) = broadcast::channel(512);
@@ -1274,6 +1318,7 @@ pub async fn spawn_scan_program(
         &config.safety.scope_excludes,
         config.safety.max_safety_class,
     )?;
+    let engine = engine.within(guardrail.clone());
     let job_id = config.job_id.unwrap_or_default();
     let (events_tx, _) = broadcast::channel(512);
     let auto_tune_ctrl = config
