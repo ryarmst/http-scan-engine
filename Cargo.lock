@@ -427,6 +427,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-rustls",
+ "url",
 ]
 
 [[package]]

@@ -26,6 +26,10 @@ pub struct RetentionPolicy {
     pub omit_binary_bodies: bool,
     pub store_raw_wire: RawWireRetention,
     pub preserve_pinned_full: bool,
+    /// Keep of a request only its method, its path without the query, and the names of its headers, whatever else the
+    /// policy says. For requests that contain passwords.
+    #[serde(default)]
+    pub omit_request_secrets: bool,
 }
 
 impl Default for RetentionPolicy {
@@ -37,6 +41,7 @@ impl Default for RetentionPolicy {
             omit_binary_bodies: true,
             store_raw_wire: RawWireRetention::Never,
             preserve_pinned_full: true,
+            omit_request_secrets: false,
         }
     }
 }
@@ -100,6 +105,9 @@ pub struct ExchangeMetrics {
     pub protocol: Protocol,
     pub connection_reused: bool,
     pub redirect_location: Option<String>,
+    /// Why the engine didn't follow the redirect, although it was asked to.
+    #[serde(default)]
+    pub redirect_refused: Option<String>,
     pub content_type: Option<String>,
     pub content_encoding: Option<String>,
 
@@ -137,6 +145,7 @@ impl Default for ExchangeMetrics {
             protocol: Protocol::Http1_1,
             connection_reused: false,
             redirect_location: None,
+            redirect_refused: None,
             content_type: None,
             content_encoding: None,
             timings: TimingReport::default(),

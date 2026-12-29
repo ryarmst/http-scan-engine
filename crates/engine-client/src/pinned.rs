@@ -72,20 +72,6 @@ impl H1PinnedConnection {
             last_upgrade_response: None,
         }
     }
-
-    fn effective_url(&self, req: &WireRequest) -> String {
-        let path = req
-            .target_bytes()
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_else(|| "/".to_string());
-        if path.starts_with("http://") || path.starts_with("https://") {
-            path
-        } else if path.starts_with('/') {
-            format!("{}{}", self.target.origin_url(), path)
-        } else {
-            format!("{}/{}", self.target.origin_url(), path)
-        }
-    }
 }
 
 #[async_trait]
@@ -107,7 +93,7 @@ impl PinnedConnection for H1PinnedConnection {
         req: WireRequest,
         opts: RequestOptions,
     ) -> Result<ExchangeRecord, EngineError> {
-        let url = self.effective_url(&req);
+        let url = self.target.url_of(&req);
         self.guardrail
             .check_url_and_safety(&url, opts.safety_class)?;
 
@@ -152,7 +138,7 @@ impl PinnedConnection for H1PinnedConnection {
         opts: RequestOptions,
     ) -> Result<Vec<ExchangeRecord>, EngineError> {
         for req in &reqs {
-            let url = self.effective_url(req);
+            let url = self.target.url_of(req);
             self.guardrail
                 .check_url_and_safety(&url, opts.safety_class)?;
         }
@@ -252,20 +238,6 @@ impl H2PinnedConnection {
             seq: AtomicU64::new(0),
         }
     }
-
-    fn effective_url(&self, req: &WireRequest) -> String {
-        let path = req
-            .target_bytes()
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_else(|| "/".to_string());
-        if path.starts_with("http://") || path.starts_with("https://") {
-            path
-        } else if path.starts_with('/') {
-            format!("{}{}", self.target.origin_url(), path)
-        } else {
-            format!("{}/{}", self.target.origin_url(), path)
-        }
-    }
 }
 
 #[async_trait]
@@ -287,7 +259,7 @@ impl PinnedConnection for H2PinnedConnection {
         req: WireRequest,
         opts: RequestOptions,
     ) -> Result<ExchangeRecord, EngineError> {
-        let url = self.effective_url(&req);
+        let url = self.target.url_of(&req);
         self.guardrail
             .check_url_and_safety(&url, opts.safety_class)?;
 
@@ -329,7 +301,7 @@ impl PinnedConnection for H2PinnedConnection {
         opts: RequestOptions,
     ) -> Result<Vec<ExchangeRecord>, EngineError> {
         for req in &reqs {
-            let url = self.effective_url(req);
+            let url = self.target.url_of(req);
             self.guardrail
                 .check_url_and_safety(&url, opts.safety_class)?;
         }
@@ -429,20 +401,6 @@ impl H3PinnedConnection {
             seq: AtomicU64::new(0),
         }
     }
-
-    fn effective_url(&self, req: &WireRequest) -> String {
-        let path = req
-            .target_bytes()
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_else(|| "/".to_string());
-        if path.starts_with("http://") || path.starts_with("https://") {
-            path
-        } else if path.starts_with('/') {
-            format!("{}{}", self.target.origin_url(), path)
-        } else {
-            format!("{}/{}", self.target.origin_url(), path)
-        }
-    }
 }
 
 #[async_trait]
@@ -464,7 +422,7 @@ impl PinnedConnection for H3PinnedConnection {
         mut req: WireRequest,
         opts: RequestOptions,
     ) -> Result<ExchangeRecord, EngineError> {
-        let url = self.effective_url(&req);
+        let url = self.target.url_of(&req);
         self.guardrail
             .check_url_and_safety(&url, opts.safety_class)?;
 
@@ -510,7 +468,7 @@ impl PinnedConnection for H3PinnedConnection {
         opts: RequestOptions,
     ) -> Result<Vec<ExchangeRecord>, EngineError> {
         for r in &reqs {
-            let url = self.effective_url(r);
+            let url = self.target.url_of(r);
             self.guardrail
                 .check_url_and_safety(&url, opts.safety_class)?;
         }

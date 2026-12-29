@@ -839,6 +839,7 @@ async fn read_h3_response(
         protocol: Protocol::Http3,
         connection_reused,
         redirect_location,
+        redirect_refused: None,
         content_type: content_type_norm,
         content_encoding,
         timings,

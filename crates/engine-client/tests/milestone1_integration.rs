@@ -334,7 +334,7 @@ async fn scope_guardrail_blocks_out_of_scope_redirect_and_safety_class() {
         Err(EngineError::SafetyClassExceeded { .. })
     ));
 
-    // Following redirect to out-of-scope host is blocked before second socket dial.
+    // A redirect to an out-of-scope host isn't followed, and the response that asked for it is kept.
     let mut redir_plan = RequestPlan::new(
         Target::http("127.0.0.1", addr.port()),
         WireRequest::get("/bounce"),
@@ -343,10 +343,9 @@ async fn scope_guardrail_blocks_out_of_scope_redirect_and_safety_class() {
         max_hops: 3,
         preserve_auth_cross_origin: false,
     };
-    assert!(matches!(
-        engine.send(redir_plan).await,
-        Err(EngineError::ScopeBlocked { .. })
-    ));
+    let kept = engine.send(redir_plan).await.unwrap();
+    assert_eq!(kept.metrics.status_code, Some(302));
+    assert!(kept.metrics.redirect_refused.is_some());
 
     srv.await.unwrap();
 }

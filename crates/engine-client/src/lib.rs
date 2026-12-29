@@ -3,6 +3,7 @@
 //! session slots, safe-scan health monitor, rate budgets, and pluggable sinks.
 
 pub mod batch;
+mod cookies;
 pub mod engine;
 pub mod flow;
 pub mod hooks;
@@ -18,7 +19,7 @@ pub mod sinks;
 pub use batch::{DefaultRequestBatch, RequestBatch};
 pub use engine::{DefaultHttpEngine, HttpEngine, HttpEngineBuilder};
 pub use hooks::{EngineHook, RequestContext, WireDirection};
-pub use job_runner::{JobHandle, ProgramJobConfig, ScanContext, ScanProgram};
+pub use job_runner::{ExpandedJob, JobHandle, ProgramJobConfig, ScanContext, ScanProgram};
 pub use pinned::{H1PinnedConnection, H2PinnedConnection, H3PinnedConnection, PinnedConnection};
 pub use rate::{
     AutoTuneAdjustment, AutoTuneController, DynamicConcurrencyGate, DynamicConcurrencyPermit,

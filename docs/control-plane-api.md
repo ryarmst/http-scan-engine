@@ -36,13 +36,15 @@ All requests follow standard JSON-RPC 2.0 (`{ "jsonrpc": "2.0", "id": 1, "method
 
 | Method | Parameters | Returns | Notes |
 | :--- | :--- | :--- | :--- |
+| `jobs.expand` | `{ spec: ScanJobSpec }` | `{ requests: RequestPlan[], skipped_targets }` | Builds the requests of a `requests`, `templated` or `multi_templated` job without sending anything, so that a client can check them first. They are in the order in which the job sends them, and `attribution` has the test and the payload. |
 | `jobs.create` | `{ spec: ScanJobSpec, sink?: SinkConfig }` | `{ jobId, status }` | Compiles and starts (or creates in `paused` state) a scan job—supporting `requests`, `templated`, `batched`, declarative `flow` (`FlowSpec`), or embedded `script` (`ScriptSpec`). Refuses templates whose payloads can't be inserted. For `multi_templated`, the error names each such target; `execution.skip_invalid_targets` runs the others and lists the skipped ones in `JobSnapshot.skipped_targets`, unless no target is left. |
 | `jobs.list` | `{ status?: JobState[] }` | `{ jobs: JobSnapshot[] }` | Lists active and completed jobs with progress and health counters. |
 | `jobs.get` | `{ jobId }` | `JobSnapshot` | Detailed state, effective rate, baseline vs. current latency percentiles, pause reason. `completed`, `failed` and `blocked` count each attempted request once, and each has a stored record. A job that stops because of an error is `failed`, and `error` says why. |
 | `jobs.pause` | `{ jobId, reason? }` | `{ ok: true, status }` | Immediately halts new request dispatch while letting in-flight requests drain cleanly. |
 | `jobs.resume` | `{ jobId }` | `{ ok: true, status }` | Resumes a user-paused or safety-paused job (resets or relaxes circuit breaker window if requested). |
 | `jobs.updateRate` | `{ jobId, rate: RatePolicy }` | `{ ok: true, effectiveRate }` | Hot-updates RPS cap and concurrency without restarting the job. |
-| `jobs.updateSessionSlot` | `{ jobId, slotId, update: SessionSlotUpdate, autoResumeSlot?: bool }` | `{ ok: true, reQueuedCount }` | Updates a specific named `SessionSlot`'s placements/cookies (after Orchestrator runs a WASMS login Workflow), releasing only that slot's held/re-queued requests. |
+| `jobs.updateSessionSlot` | `{ jobId, slotId, update: SessionSlotUpdate, autoResumeSlot?: bool }` | `{ ok: true, reQueuedCount }` | Updates a specific named `SessionSlot`'s placements and cookies (`cookies` replaces all cookies of the slot; after Orchestrator runs a WASMS login Workflow), releasing only that slot's held/re-queued requests. |
+| `jobs.getSessionSlot` | `{ jobId, slotId }` | `{ placements, vars, cookies, paused }` | What a slot holds now, so that a borrowed session can go back with its current cookies. It also works after the job has ended, until the daemon stops. The answer contains credentials. |
 | `jobs.cancel` | `{ jobId }` | `{ ok: true, summary }` | Gracefully terminates the job and flushes all sinks. |
 
 ### 2.3 Interactive Managed Sessions (External Programmatic Driver)

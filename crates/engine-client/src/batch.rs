@@ -136,7 +136,8 @@ impl DefaultRequestBatch {
 
 #[async_trait]
 impl RequestBatch for DefaultRequestBatch {
-    fn queue(&mut self, plan: RequestPlan) -> BatchItemId {
+    fn queue(&mut self, mut plan: RequestPlan) -> BatchItemId {
+        self.engine.fill_defaults(&mut plan);
         let id = BatchItemId::new();
         let index = self.queued.len();
         self.queued.push(QueuedItem { id, index, plan });
@@ -166,9 +167,6 @@ impl RequestBatch for DefaultRequestBatch {
                 let mut prepared_items = Vec::with_capacity(items.len());
                 let mut plans = Vec::with_capacity(items.len());
                 for item in items {
-                    let url = item.plan.effective_url();
-                    self.guardrail
-                        .check_url_and_safety(&url, item.plan.options.safety_class)?;
                     let mut materialized = if item.plan.derived_fields.is_empty() {
                         item.plan.request.clone()
                     } else {
@@ -178,6 +176,9 @@ impl RequestBatch for DefaultRequestBatch {
                             &MaterializeContext::default(),
                         )?
                     };
+                    // Derived fields can change the address too.
+                    self.guardrail
+                        .check_url_and_safety(&item.plan.target.url_of(&materialized), item.plan.options.safety_class)?;
                     if let Some(fp) = &item.plan.options.client_fingerprint {
                         materialized.apply_header_order(&fp.default_header_order);
                     }
@@ -275,9 +276,6 @@ impl RequestBatch for DefaultRequestBatch {
                 let mut prepared_items = Vec::with_capacity(items.len());
                 let mut plans = Vec::with_capacity(items.len());
                 for item in items {
-                    let url = item.plan.effective_url();
-                    self.guardrail
-                        .check_url_and_safety(&url, item.plan.options.safety_class)?;
                     let mut materialized = if item.plan.derived_fields.is_empty() {
                         item.plan.request.clone()
                     } else {
@@ -287,6 +285,9 @@ impl RequestBatch for DefaultRequestBatch {
                             &MaterializeContext::default(),
                         )?
                     };
+                    // Derived fields can change the address too.
+                    self.guardrail
+                        .check_url_and_safety(&item.plan.target.url_of(&materialized), item.plan.options.safety_class)?;
                     if let Some(fp) = &item.plan.options.client_fingerprint {
                         materialized.apply_header_order(&fp.default_header_order);
                     }
@@ -373,9 +374,6 @@ impl RequestBatch for DefaultRequestBatch {
                     let connector = self.connector.clone();
                     let guardrail = self.guardrail.clone();
                     handles.push(tokio::spawn(async move {
-                        let url = item.plan.effective_url();
-                        guardrail.check_url_and_safety(&url, item.plan.options.safety_class)?;
-
                         let mut materialized = if item.plan.derived_fields.is_empty() {
                             item.plan.request.clone()
                         } else {
@@ -385,6 +383,8 @@ impl RequestBatch for DefaultRequestBatch {
                                 &MaterializeContext::default(),
                             )?
                         };
+                        // Derived fields can change the address too.
+                        guardrail.check_url_and_safety(&item.plan.target.url_of(&materialized), item.plan.options.safety_class)?;
                         if let Some(fp) = &item.plan.options.client_fingerprint {
                             materialized.apply_header_order(&fp.default_header_order);
                         }

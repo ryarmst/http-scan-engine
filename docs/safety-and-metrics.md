@@ -50,7 +50,7 @@ Automated scans can inadvertently overload an application server, trip rate limi
 | **Rate-Limit (`429` / `Retry-After`) & Engine-Wide Budgets** | HTTP `429` count + `Retry-After` header parsing, plus **engine-wide keyed `RateBudget`s** spanning concurrent jobs (keyed by `Host`, `SessionSlot`, `Global`, or custom key — seeded from WASMS `Control.rateLimits`). | On `429`: respect `Retry-After` cooldown or step down RPS; `>= 5` `429`s in 30s → **Throttle / Pause**. | Prevents multiple concurrent jobs from collectively exceeding a host or per-user rate limit. |
 | **Session Expiry Verification** | Slot `suspect_expired` `Criterion` + single-flight `verify_session` check | Only pauses the specific **`SessionSlot`** if `verify_session` fails (or if no verifier is configured). | Prevents expected `401`/`403` authorization denials from falsely pausing an authorization-matrix scan. |
 | **Custom `blockSignature` Triggers** | Unified WASMS `Criterion` (`simple`, `regex`, `jsonpath`, `xpath`) | Configurable per rule: `TagOnly`, `PinEvidence`, `Throttle`, `Pause`, `Abort`. | Supports HTTP 200 GraphQL/JSON WAF denials as well as status/header blocks. |
-| **Scope Allowlist, Excludes & Safety Classes** | `scope_allowlist` (required match when non-empty) + `scope_excludes` + `SafetyClass` ceiling (`max_safety_class`). | Any out-of-scope URL (including **every redirect hop**) or request above `max_safety_class` → **Refused before socket write**. | Defense-in-depth enforcement of WASMS ADR 0017 (`TargetScope` + `Interaction.safety`). |
+| **Scope Allowlist, Excludes & Safety Classes** | `scope_allowlist` (required match when non-empty) + `scope_excludes` + `SafetyClass` ceiling (`max_safety_class`). | Any out-of-scope URL or request above `max_safety_class` → **Refused before socket write**. | Defense-in-depth enforcement of WASMS ADR 0017 (`TargetScope` + `Interaction.safety`). |
 
 ### 1.3 Pause, In-Flight & Retry Semantics
 
@@ -104,6 +104,24 @@ pub struct LatencyDriftRule {
 }
 ```
 
+### What the Scope Check Looks At
+
+The engine compares the patterns with the address it connects to, followed by the path of the request line. If the request line holds a full URL, its host doesn't count. The check holds for everything a job sends: requests, templates, batches, pinned connections, flow steps, scripts, session checks and every redirect hop. WebSocket connections and single sends are held to the limit that the engine was built with.
+
+The patterns see an address as it is written. The engine doesn't decode paths, so `/%61dmin` doesn't match an exclusion of `/admin`. A client that has rules about paths can get the finished requests of a job from `jobs.expand` and check them before it starts the job.
+
+A redirect that would leave the scope isn't followed. The job keeps the response, and `metrics.redirect_refused` says why. After a redirect to another host, the engine sends only `Accept`, `Accept-Encoding`, `Accept-Language` and `User-Agent`, unless `preserve_auth_cross_origin` is set. `307` and `308` repeat the method and the body. Other redirects become a `GET`.
+
+### Payloads and Sessions
+
+The engine puts the session into a request first, then the payloads, then the derived fields, so a payload can replace or change a token. The answer to such a request says nothing about the real session. If it matches `suspect_expired`, the engine runs `verify_session` with the unchanged session before it pauses the slot, and it ignores cookies that the answer sets. A job that changes a session value and has `suspect_expired` but no `verify_session` is refused.
+
+The cookies are those for the address that the request ends up with, also if a payload changes the path. With `RedirectPolicy::Follow`, a slot only sees the last response, so it misses cookies that a redirect sets. A job that needs them shouldn't follow redirects. The engine has no list of public suffixes, so `shop.co.uk` can set a cookie for all of `.co.uk`. It is still sent only to hosts that the job may connect to.
+
+### Settings of a Job
+
+`execution` applies to everything a job sends, including scripts, pinned connections and session checks. A setting of the request itself comes first.
+
 ### Reused Connections
 
 The engine keeps connections open and reuses them. Before it reuses an idle HTTP/1.1 connection, it checks that the server hasn't closed it and that no unread data is waiting. Otherwise it opens a new one. TLS messages without data, such as session tickets, don't count.
@@ -132,6 +150,7 @@ pub struct ExchangeMetrics {
     pub protocol: Protocol,
     pub connection_reused: bool,
     pub redirect_location: Option<String>,
+    pub redirect_refused: Option<String>,     // Why a redirect was not followed, although it was asked for
     pub content_type: Option<String>,          // Normalized media type (e.g. "application/json")
     pub content_encoding: Option<String>,      // e.g. "gzip", "br", "zstd"
 
@@ -220,11 +239,15 @@ pub struct RetentionPolicy {
     pub store_raw_wire: RawWireRetention,      // Never | MatchedOnly | Always
     /// Never truncate or drop bodies of exchanges that hit any trigger.
     pub preserve_pinned_full: bool,            // Default: true
+    /// Keep of a request only its method, its path without the query, and the names of its headers.
+    pub omit_request_secrets: bool,            // Default: false
 }
 ```
 
 The policy applies only to the stored record. **Triggers, extractors, hashes, sizes and counts use the whole body.** Triggers, extractors and `structure_hash` get at most `max_decoded_body_bytes` of it. Each request in progress can need that much memory, so lower the limit for jobs with high concurrency against large downloads.
 
 A request's own `max_response_body_bytes`, `max_decoded_body_bytes` and `capture_raw_wire` go before the policy. The cap on request bodies doesn't apply to raw requests, which are kept as they were sent. Triggers aren't checked for requests that are released together or sent on a pinned connection, so those are cut like any other.
+
+`omit_request_secrets` is for requests that contain passwords, such as those that sign a user in. It goes before everything else here, `capture_raw_wire` and `preserve_pinned_full` included. The values of `Host` and `Content-Type` stay. The response is stored as usual, and usually holds the new session.
 
 A body is cut up to three bytes earlier if the limit would split a UTF-8 character. A record that was cut says so in `body_truncated` or `request_body_truncated`. The HAR export lists it in `truncated`, with the original size and hash.

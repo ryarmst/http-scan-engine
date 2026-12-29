@@ -412,8 +412,9 @@ async fn run_step_list(
                     if !pinned.contains_key(alias) {
                         ctx.checkpoint().await?;
                         let started = Instant::now();
-                        let connected = ctx
-                            .connect(
+                        let connected = match ctx.check(&req_plan) {
+                            Err(err) => Err(err),
+                            Ok(()) => ctx.connect(
                                 &req_plan.target,
                                 ConnectOptions {
                                     timeouts: req_plan.options.timeouts.clone(),
@@ -431,8 +432,8 @@ async fn run_step_list(
                                     proxy: req_plan.options.proxy.clone(),
                                     socket_opts: req_plan.options.socket_opts.clone(),
                                 },
-                            )
-                            .await;
+                            ).await,
+                        };
                         let conn = match connected {
                             Ok(conn) => conn,
                             Err(err) => {

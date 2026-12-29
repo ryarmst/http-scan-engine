@@ -453,8 +453,7 @@ fn transform_nested(
         LocatorStep::RegexGroup {
             pattern, group, ..
         } => {
-            let re = Regex::new(pattern)
-                .map_err(|e| EngineError::Insertion(format!("invalid regex: {e}")))?;
+            let re = compiled(pattern)?;
             let text = String::from_utf8_lossy(current);
             let caps = re.captures(&text).ok_or_else(|| {
                 EngineError::Insertion(format!("regex did not match: {pattern}"))
@@ -474,6 +473,24 @@ fn transform_nested(
             "unsupported nested locator step: {other:?}"
         ))),
     }
+}
+
+/// Compiles a pattern, or takes it from the last few. Compiling takes longer than the rest of a request, and a job
+/// uses the same pattern for every payload.
+fn compiled(pattern: &str) -> Result<Regex, EngineError> {
+    const KEEP: usize = 32;
+    thread_local! {
+        static LAST: std::cell::RefCell<std::collections::VecDeque<Regex>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
+    LAST.with_borrow_mut(|last| {
+        if let Some(known) = last.iter().find(|r| r.as_str() == pattern) {
+            return Ok(known.clone());
+        }
+        let re = Regex::new(pattern).map_err(|e| EngineError::Insertion(format!("invalid regex: {e}")))?;
+        last.truncate(KEEP - 1);
+        last.push_front(re.clone());
+        Ok(re)
+    })
 }
 
 fn apply_json_pointer(

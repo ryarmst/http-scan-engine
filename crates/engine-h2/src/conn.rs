@@ -180,6 +180,7 @@ impl PendingStreamState {
             protocol: Protocol::Http2,
             connection_reused: self.connection_reused,
             redirect_location: self.redirect_location,
+            redirect_refused: None,
             content_type: self.content_type_norm,
             content_encoding: self.content_encoding,
             timings,

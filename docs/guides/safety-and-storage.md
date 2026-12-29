@@ -31,7 +31,7 @@ Every executed exchange emits an `ExchangeRecord` containing split timings, wire
 
 | Sink | Use Case |
 | :--- | :--- |
-| **`SqliteSink`** | Production WAL-mode SQLite database with indexed metric columns, typed `Attribution` columns, JSON full-record blobs, `job_checkpoints` for crash/restart resumption, and filtered pagination (`query_summaries`). |
+| **`SqliteSink`** | Production WAL-mode SQLite database with indexed metric columns, typed `Attribution` columns, JSON full-record blobs, `job_checkpoints` with the name, state and policies of each job, and filtered pagination (`query_summaries`). Only the owner can read the files. The checkpoints leave out requests, payloads, sessions and proxies because those can hold credentials. The recorded exchanges do contain them. |
 | **`HarSink`** | Writes canonical **WASMS-compatible HAR 1.2** JSONL entries with deterministic `sha256:` hashes (excluding volatile timings) and declarative `WasmsRedactionRules` (redacting cookies, sensitive headers, and query params with audit `RedactionNote`s). |
 | **`JsonlSink`** | Append-only newline-delimited full `ExchangeRecord` JSON for streaming pipelines. |
 | **`ChannelSink`** | Bounded async Tokio channel for real-time in-process consumers or WebSocket fanout. |

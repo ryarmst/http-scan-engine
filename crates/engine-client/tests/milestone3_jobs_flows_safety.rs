@@ -113,6 +113,7 @@ async fn session_slot_verify_prevents_false_pause_and_retries_on_real_expiry() {
         state_id: Some("st_alice".into()),
         placements: vec![header_placement(b"Authorization", "Bearer old-tok")],
         vars: BTreeMap::new(),
+        cookies: Vec::new(),
         cookie_jar: true,
         connection_affinity: SlotConnectionAffinity::Pooled,
         expires_after_secs: None,

@@ -807,6 +807,7 @@ async fn concurrent_single_flight_refresh_and_shared_host_rate_budget() {
         state_id: Some("st_u1".into()),
         placements: vec![header_placement(b"Authorization", "Bearer OLD")],
         vars: BTreeMap::new(),
+        cookies: Vec::new(),
         cookie_jar: false,
         connection_affinity: SlotConnectionAffinity::Pooled,
         expires_after_secs: None,

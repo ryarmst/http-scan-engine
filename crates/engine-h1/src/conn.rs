@@ -473,6 +473,7 @@ impl H1Connection {
             protocol: response.protocol,
             connection_reused,
             redirect_location,
+            redirect_refused: None,
             content_type: content_type_norm,
             content_encoding,
             timings,

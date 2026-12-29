@@ -13,12 +13,14 @@ use engine_client::{
 };
 use engine_core::{
     EngineError, EngineEvent, ExchangeRecord, JobId, JobSnapshot, JobState, PauseReason,
-    RatePolicy, RequestPlan, SafetyPolicy, ScanJobSpec, ScopeGuardrail, SessionSlotUpdate,
+    RatePolicy, RequestPlan, SafetyPolicy, ScanJobSpec, ScopeGuardrail, SessionSlotState,
+    SessionSlotUpdate,
     SyncStrategy, WorkloadSpec,
 };
 use engine_script::{LuauRuntime, ScriptRuntime};
 use engine_ws::{WsConnectOptions, WsHandshakeInfo, WsSession};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::sync::{broadcast, Mutex};
 use ulid::Ulid;
 
@@ -156,7 +158,8 @@ pub struct ManagedSession {
     pub session_id: String,
     pub job_id: JobId,
     pub name: String,
-    pub guardrail: ScopeGuardrail,
+    /// Held to the limits of the session.
+    engine: DefaultHttpEngine,
     pub sequence: AtomicU64,
     pub completed: AtomicU64,
 }
@@ -246,8 +249,16 @@ impl ServerState {
         let fanout = Arc::new(FanoutSink::new(vec![self.sqlite.clone(), bus_sink]));
 
         let name = spec.name.clone();
-        let spec_json = serde_json::to_string(&spec)
-            .map_err(|e| EngineError::Serialization(e.to_string()))?;
+        // Requests, payloads, session slots and proxies can hold credentials, so they aren't saved.
+        let spec_json = json!({
+            "schema_version": spec.schema_version,
+            "name": spec.name,
+            "metadata": spec.metadata,
+            "rate": spec.rate,
+            "safety": spec.safety,
+            "retention": spec.retention,
+        })
+        .to_string();
 
         let handle = match spec.workload {
             WorkloadSpec::Script(script_spec) => {
@@ -257,6 +268,7 @@ impl ServerState {
                     .with_rate(spec.rate)
                     .with_safety(spec.safety)
                     .with_session_slots(spec.session_slots)
+                    .with_execution(spec.execution)
                     .with_retention(spec.retention);
                 self.engine.start_program(cfg, program, fanout).await?
             }
@@ -356,6 +368,14 @@ impl ServerState {
             .await
     }
 
+    pub async fn job_session_slot(&self, job_id: &str, slot_id: &str) -> Result<SessionSlotState, EngineError> {
+        let h = self
+            .get_job(job_id)
+            .await
+            .ok_or_else(|| EngineError::InvalidTarget(format!("job not found: {job_id}")))?;
+        h.session_slot(slot_id).await
+    }
+
     pub async fn cancel_job(&self, job_id: &str) -> Result<JobSnapshot, EngineError> {
         let h = self
             .get_job(job_id)
@@ -383,7 +403,7 @@ impl ServerState {
             session_id: session_id.clone(),
             job_id,
             name,
-            guardrail,
+            engine: self.engine.within(guardrail),
             sequence: AtomicU64::new(0),
             completed: AtomicU64::new(0),
         });
@@ -417,15 +437,12 @@ impl ServerState {
             .cloned()
             .ok_or_else(|| EngineError::InvalidTarget(format!("session not found: {session_id}")))?;
 
-        let url = plan.effective_url();
-        sess.guardrail
-            .check_url_and_safety(&url, plan.options.safety_class)?;
         self.engine
             .rate_budgets()
             .acquire(&plan.target.host, plan.options.session_slot.as_deref())
             .await;
 
-        let mut rec = self.engine.send(plan).await?;
+        let mut rec = sess.engine.send(plan).await?;
         rec.job_id = Some(sess.job_id);
         rec.sequence = sess.sequence.fetch_add(1, Ordering::Relaxed);
         sess.completed.fetch_add(1, Ordering::Relaxed);
@@ -454,12 +471,7 @@ impl ServerState {
             .cloned()
             .ok_or_else(|| EngineError::InvalidTarget(format!("session not found: {session_id}")))?;
 
-        for item in &items {
-            sess.guardrail
-                .check_url_and_safety(&item.effective_url(), item.options.safety_class)?;
-        }
-
-        let mut gate = self.engine.batch(strategy);
+        let mut gate = sess.engine.batch(strategy);
         for item in items {
             gate.queue(item);
         }

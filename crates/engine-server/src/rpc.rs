@@ -200,6 +200,16 @@ async fn dispatch_rpc(
             Ok(json!({ "jobId": job_id, "status": status }))
         }
 
+        "jobs.expand" => {
+            #[derive(Deserialize)]
+            struct P {
+                spec: ScanJobSpec,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let built = state.engine.expand_job(&p.spec).await.map_err(engine_err)?;
+            Ok(json!(built))
+        }
+
         "jobs.list" => {
             let jobs = state.list_jobs().await;
             Ok(json!({ "jobs": jobs }))
@@ -274,6 +284,18 @@ async fn dispatch_rpc(
                 .await
                 .map_err(engine_err)?;
             Ok(json!({ "ok": true }))
+        }
+
+        "jobs.getSessionSlot" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                job_id: String,
+                slot_id: String,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let slot = state.job_session_slot(&p.job_id, &p.slot_id).await.map_err(engine_err)?;
+            Ok(json!(slot))
         }
 
         "jobs.cancel" => {

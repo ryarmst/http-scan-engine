@@ -68,6 +68,10 @@ pub struct SessionSlotSpec {
     pub placements: Vec<SessionPlacement>,
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
+    /// Each is sent only where a browser would send it.
+    #[serde(default)]
+    pub cookies: Vec<SlotCookie>,
+    /// Keep the cookies that responses set, change and delete.
     #[serde(default = "default_true")]
     pub cookie_jar: bool,
     #[serde(default)]
@@ -99,6 +103,48 @@ pub struct SessionPlacement {
     pub target: InsertionPoint,
     #[serde(with = "serde_bytes_flex")]
     pub value: Bytes,
+    /// Only requests to these origins get it, such as `https://api.shop.example`. Empty for all.
+    #[serde(default)]
+    pub origins: Vec<String>,
+}
+
+/// A cookie as a browser keeps it, in the format of Playwright.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotCookie {
+    pub name: String,
+    pub value: String,
+    /// With a dot in front, subdomains get it too. Without one, only this host does.
+    pub domain: String,
+    #[serde(default = "root_path")]
+    pub path: String,
+    /// In seconds since 1970, or -1 for a cookie that ends with the browser.
+    #[serde(default = "no_expiry")]
+    pub expires: f64,
+    #[serde(default)]
+    pub http_only: bool,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_site: Option<String>,
+}
+
+fn root_path() -> String {
+    "/".into()
+}
+
+fn no_expiry() -> f64 {
+    -1.0
+}
+
+/// What a slot holds now, so that its session can go back to where it came from.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionSlotState {
+    pub placements: Vec<SessionPlacement>,
+    pub vars: BTreeMap<String, String>,
+    pub cookies: Vec<SlotCookie>,
+    /// Why the slot waits for a new session, if it does.
+    pub paused: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -120,7 +166,8 @@ pub struct SessionVerifyCheck {
 pub struct SessionSlotUpdate {
     pub placements: Option<Vec<SessionPlacement>>,
     pub vars: Option<BTreeMap<String, String>>,
-    pub cookies: Option<BTreeMap<String, String>>,
+    /// Replaces all cookies of the slot.
+    pub cookies: Option<Vec<SlotCookie>>,
     pub reset_ttl_secs: Option<u64>,
 }
 
@@ -503,6 +550,7 @@ pub enum TransitionAction {
 
 // --- Execution, Rate, Safety, Triggers & Telemetry ---
 
+/// Applies to every request of a job, unless the request has its own setting.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ExecutionPolicy {
     pub protocol: Option<ProtocolPreference>,
