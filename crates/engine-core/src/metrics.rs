@@ -123,7 +123,11 @@ pub struct ExchangeMetrics {
     pub structure_hash: Option<u64>,
 
     pub anomaly_count: u16,
+    /// The stored response body is incomplete. The hashes and counts cover all of it.
     pub body_truncated: bool,
+    /// The stored request body is incomplete. The request was sent in full.
+    #[serde(default)]
+    pub request_body_truncated: bool,
 }
 
 impl Default for ExchangeMetrics {
@@ -152,6 +156,7 @@ impl Default for ExchangeMetrics {
             structure_hash: None,
             anomaly_count: 0,
             body_truncated: false,
+            request_body_truncated: false,
         }
     }
 }

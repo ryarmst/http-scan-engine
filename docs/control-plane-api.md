@@ -64,9 +64,9 @@ When a job runs with `SqliteSink` enabled, the UI and external Analyzer can quer
 
 | Method | Parameters | Returns | Notes |
 | :--- | :--- | :--- | :--- |
-| `results.query` | `{ jobId, filter?, sort?, cursor?, limit? }` | `{ rows: ExchangeSummary[], nextCursor }` | Fast indexed pagination over split metrics AND typed `attribution` (`interactionId`, `stateId`, `parameterName`, `testCaseId`, `payloadSetId`, `payloadIndex`, `isBaseline`, `status`, `structureHash`, `headerNamesHash`, `ttfbUs`, `bodyBytes`, `bodySha256`, `simhash`, `triggerHits`). |
+| `results.query` | `{ jobId, statusCode?, interactionId?, stateId?, parameterName?, testCaseId?, structureHash?, isBaseline?, hasTriggerHits?, hasError?, errorKind?, afterSequence?, limit?, offset? }` | `{ rows: ExchangeSummary[] }` | Rows in the order of their `sequence`, with metrics, hashes and attribution. All conditions given must hold, and an unknown name is an error. The names also work in snake case, which the rows use. To page through many rows, pass the last `sequence` as `afterSequence`. |
 | `results.getExchange` | `{ jobId, exchangeId, includeRawWire?: bool }` | `ExchangeRecord` | Fetch full request/response headers, body, timings, attribution, anomalies, and raw wire bytes for one row. |
-| `results.summary` | `{ jobId, groupBy?: ("status" \| "bodySha256" \| "simhash" \| "interactionId" \| "stateId" \| "error")[] }` | `{ buckets: SummaryBucket[], stats }` | Lightweight server-side SQL aggregation for UI overview histograms (deep anomaly scoring stays in the Analyzer). |
+| `results.summary` | The conditions of `results.query`, and `groupBy?: ("status" \| "error" \| "bodySha256" \| "simhash" \| "structureHash" \| "headerNamesHash" \| "interactionId" \| "stateId" \| "parameterName" \| "testCaseId")[]`, `order?: "asc" \| "desc"` | `{ total, byStatus, uniqueBodies, buckets }` | One bucket for each combination of the fields in `groupBy`: `{ key, count, firstExchangeId, firstSequence }`. The largest come first, or the rarest with `"order": "asc"`. `limit` and `offset` apply to the buckets. |
 | `results.exportHar` | `{ jobId, exchangeIds?: ExchangeId[], redaction?: WasmsRedactionRules, includeWireAttachments?: bool }` | `{ entries: HarEntry[], hashes: string[], wireAttachments?: WireAttachment[] }` | Produces canonical HAR 1.2 entries + `sha256:` hashes validated against `@wasms/core` test vectors, using `@wasms/core` `toExchange` redaction shapes (default: unredacted per WASMS ADR 0022) plus optional raw-wire / gate-timing attachments. |
 
 ---
@@ -171,29 +171,24 @@ Enables closed-loop multi-actor session maintenance between `http-engine` and an
 
 The Orchestrator catches `slot_auth_expired`, executes the WASMS `State.establishedBy` login Workflow for `stateId`, calls `jobs.updateSessionSlot` with the refreshed placements/cookies, and the engine automatically retries the held requests and resumes slot `"customer-a"`.
 
-#### D. Batched Exchange Summary Stream (`exchanges_batch`)
+#### D. Live Exchange Summaries (`exchange_summary`)
+
+One message for each exchange, for clients that subscribe to the `exchanges` channel. With full exchanges, the type is `exchange` and the whole record is in `record`. An analysis should read `results.query` or `results.summary` instead.
 
 ```jsonc
 {
-  "type": "exchanges_batch",
+  "type": "exchange_summary",
   "jobId": "job_01J...",
-  "items": [
-    {
-      "exchangeId": "ex_01J...",
-      "sequence": 4211,
-      "payloads": [{ "insertionPointId": "orderId", "value": "999999999999" }],
-      "statusCode": 500,
-      "protocol": "http/2",
-      "ttfbUs": 61200,
-      "totalUs": 63400,
-      "responseHeaderBytes": 412,
-      "responseBodyBytes": 184,
-      "responseLineCount": 7,
-      "responseWordCount": 24,
-      "bodySha256": "a1b2c3...",
-      "bodySimhash": "0x9f12a8c0...",
-      "triggerHits": ["server-error"]
-    }
-  ]
+  "item": {
+    "exchange_id": "ex_01J...",
+    "sequence": 4211,
+    "status_code": 500,
+    "protocol": "http/2",
+    "ttfb_us": 61200,
+    "total_us": 63400,
+    "response_body_bytes": 184,
+    "body_sha256": "a1b2c3...",
+    "trigger_hits": ["server-error"]
+  }
 }
 ```

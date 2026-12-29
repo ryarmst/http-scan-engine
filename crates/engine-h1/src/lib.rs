@@ -84,7 +84,7 @@ mod tests {
 
         let mut collector = BodyCollector::new(Some("gzip".into()), 256, 1024);
         collector.push_wire_chunk(&gz);
-        let collected = collector.finalize();
+        let collected = collector.finalize(None);
 
         assert_eq!(collected.metrics.decoded_bytes, 1024);
         assert_eq!(collected.stored_body.len(), 256);

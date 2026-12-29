@@ -160,7 +160,22 @@ pub struct WasmsHarExchange {
     pub entry: JsonValue,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redactions: Vec<RedactionNote>,
+    /// Bodies that aren't complete in `entry`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncated: Vec<TruncationNote>,
     pub source: String,
+}
+
+/// The size and hash of the body before it was cut. They are left out if the engine never had
+/// all of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TruncationNote {
+    pub part: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_hash: Option<String>,
 }
 
 /// Convert an `ExchangeRecord` into a canonical HAR 1.2 entry + WASMS `sha256:` hash
@@ -276,8 +291,28 @@ pub fn exchange_to_wasms_har(
         }),
     );
 
+    let mut truncated = Vec::new();
+    if rec.metrics.request_body_truncated {
+        truncated.push(TruncationNote {
+            part: "request-body".into(),
+            original_size: Some(rec.metrics.request_body_bytes),
+            original_hash: None,
+        });
+    }
+    if rec.metrics.body_truncated {
+        let known = !rec.response.iter().flat_map(|r| &r.anomalies).any(|a| {
+            matches!(a, engine_core::ParseAnomaly::DecompressionLimitExceeded { .. })
+        });
+        truncated.push(TruncationNote {
+            part: "response-body".into(),
+            original_size: known.then_some(rec.metrics.response_body_decoded_bytes),
+            original_hash: known.then(|| format!("sha256:{}", hex::encode(rec.metrics.body_sha256))),
+        });
+    }
+
     WasmsHarExchange {
         hash,
+        truncated,
         entry: JsonValue::Object(full_entry),
         redactions,
         source: source.to_string(),
@@ -396,23 +431,147 @@ impl ExchangeSink for HarSink {
 
 // --- WAL-mode SQLite Sink with Indexed Metrics, Typed Attribution & Checkpointing ---
 
+/// Every condition given must hold. An unknown name is an error, not a condition left out.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ExchangeQueryFilter {
+    #[serde(alias = "jobId")]
     pub job_id: Option<String>,
+    #[serde(alias = "statusCode")]
     pub status_code: Option<u16>,
+    #[serde(alias = "interactionId")]
     pub interaction_id: Option<String>,
+    #[serde(alias = "stateId")]
     pub state_id: Option<String>,
+    #[serde(alias = "isBaseline")]
     pub is_baseline: Option<bool>,
+    #[serde(alias = "hasTriggerHits")]
     pub has_trigger_hits: Option<bool>,
     /// `true` for requests without a response, whether they failed or were blocked.
+    #[serde(alias = "hasError")]
     pub has_error: Option<bool>,
     /// Such as `timeout` or `scope_blocked`.
+    #[serde(alias = "errorKind")]
     pub error_kind: Option<String>,
+    #[serde(alias = "testCaseId")]
     pub test_case_id: Option<String>,
+    #[serde(alias = "parameterName")]
     pub parameter_name: Option<String>,
+    #[serde(alias = "structureHash")]
     pub structure_hash: Option<String>,
+    /// Only rows after this `sequence`. Faster than `offset` for paging through many rows.
+    #[serde(alias = "afterSequence")]
+    pub after_sequence: Option<u64>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+}
+
+impl ExchangeQueryFilter {
+    /// The conditions as SQL with their values, without paging.
+    fn conditions(&self) -> (String, Vec<rusqlite::types::Value>) {
+        use rusqlite::types::Value;
+        let text = |v: &Option<String>| v.clone().map(Value::Text);
+        let mut sql = String::from(" WHERE 1=1");
+        let mut vals = Vec::new();
+        for (condition, value) in [
+            ("job_id = ?", text(&self.job_id)),
+            ("status_code = ?", self.status_code.map(|s| Value::Integer(s as i64))),
+            ("interaction_id = ?", text(&self.interaction_id)),
+            ("state_id = ?", text(&self.state_id)),
+            ("is_baseline = ?", self.is_baseline.map(|b| Value::Integer(b as i64))),
+            ("(trigger_hits_json != '[]') = ?", self.has_trigger_hits.map(|b| Value::Integer(b as i64))),
+            ("error_kind = ?", text(&self.error_kind)),
+            ("test_case_id = ?", text(&self.test_case_id)),
+            ("parameter_name = ?", text(&self.parameter_name)),
+            ("structure_hash = ?", text(&self.structure_hash)),
+            ("sequence > ?", self.after_sequence.map(|s| Value::Integer(s as i64))),
+        ] {
+            if let Some(value) = value {
+                sql.push_str(" AND ");
+                sql.push_str(condition);
+                vals.push(value);
+            }
+        }
+        match self.has_error {
+            Some(true) => sql.push_str(" AND error_kind IS NOT NULL"),
+            Some(false) => sql.push_str(" AND error_kind IS NULL"),
+            None => {}
+        }
+        (sql, vals)
+    }
+}
+
+/// What `summarize` can group by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GroupField {
+    Status,
+    Error,
+    BodySha256,
+    Simhash,
+    StructureHash,
+    HeaderNamesHash,
+    InteractionId,
+    StateId,
+    ParameterName,
+    TestCaseId,
+}
+
+impl GroupField {
+    fn column(self) -> &'static str {
+        match self {
+            Self::Status => "status_code",
+            Self::Error => "error_kind",
+            Self::BodySha256 => "body_sha256",
+            Self::Simhash => "body_simhash",
+            Self::StructureHash => "structure_hash",
+            Self::HeaderNamesHash => "header_names_hash",
+            Self::InteractionId => "interaction_id",
+            Self::StateId => "state_id",
+            Self::ParameterName => "parameter_name",
+            Self::TestCaseId => "test_case_id",
+        }
+    }
+}
+
+/// Which buckets come first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BucketOrder {
+    /// The smallest, which is where a fuzzing job's anomalies are.
+    Asc,
+    #[default]
+    Desc,
+}
+
+impl BucketOrder {
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Asc => "ASC",
+            Self::Desc => "DESC",
+        }
+    }
+}
+
+/// Exchanges that have the same value in every field grouped by.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SummaryBucket {
+    pub key: BTreeMap<GroupField, JsonValue>,
+    pub count: u64,
+    /// The first exchange of the bucket, as an example.
+    pub first_exchange_id: String,
+    pub first_sequence: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExchangeSummary {
+    pub total: u64,
+    pub by_status: BTreeMap<String, u64>,
+    pub unique_bodies: u64,
+    /// One for each combination of the fields grouped by, in the order asked for.
+    pub buckets: Vec<SummaryBucket>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -444,6 +603,8 @@ pub struct ExchangeSummaryRow {
     pub structure_hash: Option<String>,
     pub anomaly_count: u16,
     pub trigger_hits_json: String,
+    /// The stored body is incomplete. The hashes and counts cover all of it.
+    pub body_truncated: bool,
     pub error_kind: Option<String>,
     /// The request was sent twice. See [`ExchangeRecord::resent`].
     pub resent: bool,
@@ -462,7 +623,7 @@ INSERT OR REPLACE INTO exchanges (
     status_code, protocol, ttfb_us, total_us,
     response_header_bytes, response_body_bytes, response_line_count, response_word_count,
     body_sha256, body_simhash, header_names_hash, structure_hash,
-    anomaly_count, trigger_hits_json, error_kind, record_json, resent
+    anomaly_count, trigger_hits_json, error_kind, record_json, resent, body_truncated
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5,
     ?6, ?7, ?8, ?9,
@@ -470,7 +631,7 @@ INSERT OR REPLACE INTO exchanges (
     ?14, ?15, ?16, ?17,
     ?18, ?19, ?20, ?21,
     ?22, ?23, ?24, ?25,
-    ?26, ?27, ?28, ?29, ?30
+    ?26, ?27, ?28, ?29, ?30, ?31
 )
 "#;
 
@@ -533,7 +694,8 @@ impl SqliteSink {
                 trigger_hits_json TEXT NOT NULL,
                 error_kind TEXT,
                 record_json TEXT NOT NULL,
-                resent INTEGER NOT NULL DEFAULT 0
+                resent INTEGER NOT NULL DEFAULT 0,
+                body_truncated INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_exchanges_job_seq ON exchanges(job_id, sequence);
@@ -543,6 +705,7 @@ impl SqliteSink {
             CREATE INDEX IF NOT EXISTS idx_exchanges_test ON exchanges(job_id, test_case_id);
             CREATE INDEX IF NOT EXISTS idx_exchanges_param ON exchanges(job_id, parameter_name);
             CREATE INDEX IF NOT EXISTS idx_exchanges_structure ON exchanges(job_id, structure_hash);
+            CREATE INDEX IF NOT EXISTS idx_exchanges_error ON exchanges(job_id, error_kind);
 
             CREATE TABLE IF NOT EXISTS job_checkpoints (
                 job_id TEXT PRIMARY KEY,
@@ -555,10 +718,12 @@ impl SqliteSink {
             "#,
         )
         .map_err(|e| EngineError::Transport(format!("SQLite schema init failed: {e}")))?;
-        // Databases from before this column existed.
-        if conn.prepare("SELECT resent FROM exchanges").is_err() {
-            conn.execute_batch("ALTER TABLE exchanges ADD COLUMN resent INTEGER NOT NULL DEFAULT 0")
-                .map_err(|e| EngineError::Transport(format!("SQLite schema update failed: {e}")))?;
+        // Databases from before these columns existed.
+        for column in ["resent", "body_truncated"] {
+            if conn.prepare(&format!("SELECT {column} FROM exchanges")).is_err() {
+                conn.execute_batch(&format!("ALTER TABLE exchanges ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"))
+                    .map_err(|e| EngineError::Transport(format!("SQLite schema update failed: {e}")))?;
+            }
         }
 
         let shared_conn = Arc::new(StdMutex::new(conn));
@@ -701,59 +866,13 @@ impl SqliteSink {
                     response_body_bytes, response_line_count, response_word_count,
                     body_sha256, body_simhash, anomaly_count, trigger_hits_json, error_kind,
                     resent, test_case_id, payload_set_id, payload_index, header_names_hash,
-                    structure_hash
-             FROM exchanges WHERE 1=1",
+                    structure_hash, body_truncated
+             FROM exchanges",
         );
-        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(j) = &filter.job_id {
-            sql.push_str(" AND job_id = ?");
-            vals.push(rusqlite::types::Value::Text(j.clone()));
-        }
-        if let Some(s) = filter.status_code {
-            sql.push_str(" AND status_code = ?");
-            vals.push(rusqlite::types::Value::Integer(s as i64));
-        }
-        if let Some(i) = &filter.interaction_id {
-            sql.push_str(" AND interaction_id = ?");
-            vals.push(rusqlite::types::Value::Text(i.clone()));
-        }
-        if let Some(st) = &filter.state_id {
-            sql.push_str(" AND state_id = ?");
-            vals.push(rusqlite::types::Value::Text(st.clone()));
-        }
-        if let Some(b) = filter.is_baseline {
-            sql.push_str(" AND is_baseline = ?");
-            vals.push(rusqlite::types::Value::Integer(if b { 1 } else { 0 }));
-        }
-        if filter.has_trigger_hits == Some(true) {
-            sql.push_str(" AND trigger_hits_json != '[]'");
-        }
-        match filter.has_error {
-            Some(true) => sql.push_str(" AND error_kind IS NOT NULL"),
-            Some(false) => sql.push_str(" AND error_kind IS NULL"),
-            None => {}
-        }
-        if let Some(kind) = &filter.error_kind {
-            sql.push_str(" AND error_kind = ?");
-            vals.push(rusqlite::types::Value::Text(kind.clone()));
-        }
-        for (column, value) in [
-            ("test_case_id", &filter.test_case_id),
-            ("parameter_name", &filter.parameter_name),
-            ("structure_hash", &filter.structure_hash),
-        ] {
-            if let Some(value) = value {
-                sql.push_str(&format!(" AND {column} = ?"));
-                vals.push(rusqlite::types::Value::Text(value.clone()));
-            }
-        }
+        let (conditions, vals) = filter.conditions();
+        sql.push_str(&conditions);
         sql.push_str(" ORDER BY sequence ASC");
-        if let Some(lim) = filter.limit {
-            sql.push_str(&format!(" LIMIT {lim}"));
-        }
-        if let Some(off) = filter.offset {
-            sql.push_str(&format!(" OFFSET {off}"));
-        }
+        sql.push_str(&paging(filter));
 
         let mut stmt = conn
             .prepare(&sql)
@@ -787,6 +906,7 @@ impl SqliteSink {
                     payload_index: r.get::<_, Option<i64>>(23)?.map(|v| v as u64),
                     header_names_hash: r.get(24)?,
                     structure_hash: r.get(25)?,
+                    body_truncated: r.get(26)?,
                 })
             })
             .map_err(|e| EngineError::Transport(format!("SQLite query map failed: {e}")))?;
@@ -796,6 +916,79 @@ impl SqliteSink {
             out.push(row.map_err(|e| EngineError::Transport(format!("SQLite row error: {e}")))?);
         }
         Ok(out)
+    }
+
+    /// Counts the exchanges that `filter` selects. Its paging applies to the buckets.
+    pub fn summarize(
+        &self,
+        filter: &ExchangeQueryFilter,
+        group_by: &[GroupField],
+        order: BucketOrder,
+    ) -> Result<ExchangeSummary, EngineError> {
+        self.flush_sync()?;
+        let conn = self.conn.lock().unwrap();
+        let (conditions, vals) = filter.conditions();
+        let failed = |e: rusqlite::Error| EngineError::Transport(format!("SQLite summary failed: {e}"));
+
+        let (total, unique_bodies) = conn
+            .query_row(
+                &format!("SELECT COUNT(*), COUNT(DISTINCT body_sha256) FROM exchanges{conditions}"),
+                rusqlite::params_from_iter(vals.iter()),
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+            )
+            .map_err(failed)?;
+        let by_status = conn
+            .prepare(&format!(
+                "SELECT COALESCE(status_code, 'error'), COUNT(*) FROM exchanges{conditions} GROUP BY status_code"
+            ))
+            .and_then(|mut stmt| {
+                stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                    let status = match r.get::<_, rusqlite::types::Value>(0)? {
+                        rusqlite::types::Value::Integer(n) => n.to_string(),
+                        _ => "error".to_string(),
+                    };
+                    Ok((status, r.get::<_, i64>(1)? as u64))
+                })?
+                .collect::<Result<BTreeMap<_, _>, _>>()
+            })
+            .map_err(failed)?;
+
+        let mut buckets = Vec::new();
+        if !group_by.is_empty() {
+            let columns: Vec<_> = group_by.iter().map(|g| g.column()).collect();
+            let columns = columns.join(", ");
+            // With MIN, SQLite takes exchange_id from the row that has the lowest sequence.
+            let sql = format!(
+                "SELECT COUNT(*), MIN(sequence), exchange_id, {columns} FROM exchanges{conditions}
+                 GROUP BY {columns} ORDER BY COUNT(*) {}, MIN(sequence){}",
+                order.sql(),
+                paging(filter)
+            );
+            let mut stmt = conn.prepare(&sql).map_err(failed)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                    let mut key = BTreeMap::new();
+                    for (i, field) in group_by.iter().enumerate() {
+                        let value = match r.get::<_, rusqlite::types::Value>(3 + i)? {
+                            rusqlite::types::Value::Integer(n) => json!(n),
+                            rusqlite::types::Value::Text(t) => json!(t),
+                            _ => JsonValue::Null,
+                        };
+                        key.insert(*field, value);
+                    }
+                    Ok(SummaryBucket {
+                        key,
+                        count: r.get::<_, i64>(0)? as u64,
+                        first_sequence: r.get::<_, i64>(1)? as u64,
+                        first_exchange_id: r.get(2)?,
+                    })
+                })
+                .map_err(failed)?;
+            for row in rows {
+                buckets.push(row.map_err(failed)?);
+            }
+        }
+        Ok(ExchangeSummary { total, by_status, unique_bodies, buckets })
     }
 
     pub fn get_exchange(&self, exchange_id: &str) -> Result<Option<ExchangeRecord>, EngineError> {
@@ -830,6 +1023,18 @@ impl SqliteSink {
             )
             .map_err(|e| EngineError::Transport(format!("SQLite count failed: {e}")))?;
         Ok(count as u64)
+    }
+}
+
+/// SQLite takes an OFFSET only after a LIMIT, where -1 means all.
+fn paging(filter: &ExchangeQueryFilter) -> String {
+    match (filter.limit, filter.offset) {
+        (None, None) => String::new(),
+        (limit, offset) => format!(
+            " LIMIT {} OFFSET {}",
+            limit.map_or(-1, |l| l as i64),
+            offset.unwrap_or(0)
+        ),
     }
 }
 
@@ -890,6 +1095,7 @@ fn commit_sqlite_batch(
                 record.error.as_ref().map(|e| e.kind.as_str()),
                 record_json,
                 record.resent,
+                record.metrics.body_truncated,
             ])
             .map_err(|e| format!("SQLite batch insert failed: {e}"))?;
         }

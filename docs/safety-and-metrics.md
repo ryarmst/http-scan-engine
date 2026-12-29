@@ -214,13 +214,17 @@ pub struct RetentionPolicy {
     /// Hard streaming decompression cap to protect against gzip/brotli/zstd decompression bombs.
     /// Exceeding this halts decompression cleanly and records `ParseAnomaly::DecompressionLimitExceeded`.
     pub max_decoded_body_bytes: usize,         // Default: 16 MiB
-    /// Drop response bodies for static/binary MIME types (images, fonts, video, archives).
+    /// Drop response bodies of media, fonts and archives. SVG and `application/octet-stream` are kept.
     pub omit_binary_bodies: bool,              // Default: true
     /// Store verbatim wire bytes only when requested or when a TriggerRule matches.
     pub store_raw_wire: RawWireRetention,      // Never | MatchedOnly | Always
-    /// Never truncate or drop bodies for exchanges where any `PinEvidence` trigger fired.
+    /// Never truncate or drop bodies of exchanges that hit any trigger.
     pub preserve_pinned_full: bool,            // Default: true
 }
 ```
 
-Even when a response body is truncated or omitted from storage, **`body_sha256`, `body_simhash`, `response_body_decoded_bytes`, `line_count`, and `word_count` are always computed over the complete stream**, ensuring downstream anomaly detection remains accurate.
+The policy applies only to the stored record. **Triggers, extractors, hashes, sizes and counts use the whole body.** Triggers, extractors and `structure_hash` get at most `max_decoded_body_bytes` of it. Each request in progress can need that much memory, so lower the limit for jobs with high concurrency against large downloads.
+
+A request's own `max_response_body_bytes`, `max_decoded_body_bytes` and `capture_raw_wire` go before the policy. The cap on request bodies doesn't apply to raw requests, which are kept as they were sent. Triggers aren't checked for requests that are released together or sent on a pinned connection, so those are cut like any other.
+
+A body is cut up to three bytes earlier if the limit would split a UTF-8 character. A record that was cut says so in `body_truncated` or `request_body_truncated`. The HAR export lists it in `truncated`, with the original size and hash.
