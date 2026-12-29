@@ -588,7 +588,9 @@ pub struct SessionSlotSpec {
     pub state_id: Option<String>,              // Optional provenance ref (e.g. WASMS stateRef)
     /// Credential placements into any request location (header, cookie, query, body, XML header).
     pub placements: Vec<SessionPlacement>,
-    /// Slot-scoped cookie jar updated automatically from Set-Cookie responses on this slot.
+    /// Each is sent only where a browser would send it (domain, path, Secure, expiry).
+    pub cookies: Vec<SlotCookie>,
+    /// Keep the cookies that responses on this slot set, change and delete.
     pub cookie_jar: bool,
     /// Use `SlotOwned` for connection-bound auth (e.g. NTLM/Kerberos).
     pub connection_affinity: SlotConnectionAffinity, // Pooled (default) | SlotOwned
@@ -601,6 +603,27 @@ pub struct SessionSlotSpec {
     /// pausing the slot, so expected 401/403 authorization denials never trigger false pauses!
     pub verify_session: Option<SessionVerifyCheck>,
     pub max_auth_retries: u8,                  // Default: 2
+}
+
+/// `origins` limits a placement to requests to these origins. Empty means all.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionPlacement {
+    pub target: InsertionPoint,
+    pub value: Bytes,
+    pub origins: Vec<String>,
+}
+
+/// In JSON this is a cookie as Playwright writes it (`httpOnly`, `sameSite`, `expires` in seconds or -1).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SlotCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,                        // ".shop.example" also covers subdomains
+    pub path: String,                          // Default: "/"
+    pub expires: f64,                          // Default: -1
+    pub http_only: bool,
+    pub secure: bool,
+    pub same_site: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -683,6 +706,8 @@ impl JobHandle {
         update: SessionSlotUpdate,
         auto_resume_slot: bool,
     ) -> Result<(), EngineError>;
+    /// What a slot holds now, also after the job has ended.
+    pub async fn session_slot(&self, slot_id: &str) -> Result<SessionSlotState, EngineError>;
     pub async fn cancel(&self) -> Result<(), EngineError>;
     pub async fn wait(self) -> Result<JobSummary, EngineError>;
 }

@@ -112,6 +112,14 @@ The patterns see an address as it is written. The engine doesn't decode paths, s
 
 A redirect that would leave the scope isn't followed. The job keeps the response, and `metrics.redirect_refused` says why. After a redirect to another host, the engine sends only `Accept`, `Accept-Encoding`, `Accept-Language` and `User-Agent`, unless `preserve_auth_cross_origin` is set. `307` and `308` repeat the method and the body. Other redirects become a `GET`.
 
+### Payloads and Sessions
+
+The engine puts the session into a request first, then the payloads, then the derived fields, so a payload can replace or change a token. The answer to such a request says nothing about the real session. If it matches `suspect_expired`, the engine runs `verify_session` with the unchanged session before it pauses the slot, and it ignores cookies that the answer sets. A job that changes a session value and has `suspect_expired` but no `verify_session` is refused.
+
+### Settings of a Job
+
+`execution` applies to everything a job sends, including scripts, pinned connections and session checks. A setting of the request itself comes first.
+
 ### Reused Connections
 
 The engine keeps connections open and reuses them. Before it reuses an idle HTTP/1.1 connection, it checks that the server hasn't closed it and that no unread data is waiting. Otherwise it opens a new one. TLS messages without data, such as session tickets, don't count.

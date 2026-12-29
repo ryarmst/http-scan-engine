@@ -228,3 +228,27 @@ async fn failed_scripts_say_why() {
         assert!(snap.error.as_deref().unwrap().contains(reason), "{:?}", snap.error);
     }
 }
+
+/// Scripts get the settings of their job, too. Nothing listens at the proxy, so nothing arrives.
+#[tokio::test]
+async fn a_script_uses_the_proxy_of_its_job() {
+    let addr = spawn_echo_server().await;
+    let program = LuauRuntime::new()
+        .compile(ScriptSpec {
+            language: ScriptLanguage::Luau,
+            source: "function run(ctx, args)\n    ctx:send(http.get(args.url))\nend".into(),
+            args: json!({ "url": format!("http://{addr}/x") }),
+            limits: ScriptLimits::default(),
+        })
+        .unwrap();
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let proxy = json!({ "kind": "http_connect", "host": "127.0.0.1", "port": closed.port() });
+    let config = ProgramJobConfig::new("proxy")
+        .with_safety(SafetyPolicy::disabled())
+        .with_execution(serde_json::from_value(json!({ "proxy": proxy })).unwrap());
+    let sink = Arc::new(MemorySink::new());
+    let handle = HttpEngineBuilder::new().build().unwrap().start_program(config, program, sink.clone()).await.unwrap();
+    let _ = handle.wait().await;
+    let sent = sink.records_snapshot();
+    assert!(!sent.is_empty() && sent.iter().all(|r| r.response.is_none()));
+}

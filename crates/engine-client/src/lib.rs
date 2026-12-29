@@ -3,6 +3,7 @@
 //! session slots, safe-scan health monitor, rate budgets, and pluggable sinks.
 
 pub mod batch;
+mod cookies;
 pub mod engine;
 pub mod flow;
 pub mod hooks;

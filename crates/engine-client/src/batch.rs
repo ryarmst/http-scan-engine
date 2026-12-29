@@ -136,7 +136,8 @@ impl DefaultRequestBatch {
 
 #[async_trait]
 impl RequestBatch for DefaultRequestBatch {
-    fn queue(&mut self, plan: RequestPlan) -> BatchItemId {
+    fn queue(&mut self, mut plan: RequestPlan) -> BatchItemId {
+        self.engine.fill_defaults(&mut plan);
         let id = BatchItemId::new();
         let index = self.queued.len();
         self.queued.push(QueuedItem { id, index, plan });

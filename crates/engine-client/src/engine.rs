@@ -6,9 +6,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use engine_core::{
     apply_derived_fields, ConnectOptions, ConnectionId, ConnectionMetadata, EngineError,
-    ExchangeId, ExchangeRecord, FixupPolicy, MaterializeContext, Protocol, ProtocolPreference, RateBudget,
-    RedirectPolicy, RequestPlan, SafetyClass, ScanJobSpec, Scheme, ScopeGuardrail, SyncStrategy,
-    Target, WireRequest,
+    ExchangeId, ExchangeRecord, ExecutionPolicy, FixupPolicy, MaterializeContext, Protocol, ProtocolPreference, RateBudget,
+    RedirectPolicy, RequestPlan, SafetyClass, ScanJobSpec, Scheme, ScopeGuardrail, SocketOptions,
+    SyncStrategy, Target, TimeoutConfig, WireRequest,
 };
 use engine_h1::{ConnTimings, H1Connection};
 use engine_h2::{H2ConnTimings, H2Connection};
@@ -157,6 +157,7 @@ impl HttpEngineBuilder {
                 seq: AtomicU64::new(0),
             }),
             guardrail: self.guardrail,
+            defaults: Arc::default(),
         })
     }
 }
@@ -175,6 +176,8 @@ pub struct DefaultHttpEngine {
     inner: Arc<EngineInner>,
     /// Holds for everything that is sent through this handle.
     guardrail: ScopeGuardrail,
+    /// Settings for requests that have none of their own.
+    defaults: Arc<ExecutionPolicy>,
 }
 
 impl DefaultHttpEngine {
@@ -183,6 +186,34 @@ impl DefaultHttpEngine {
         Self {
             inner: self.inner.clone(),
             guardrail: limit.within(self.guardrail.clone()),
+            defaults: self.defaults.clone(),
+        }
+    }
+
+    /// The same engine, with settings for requests that have none of their own.
+    pub fn with_defaults(mut self, defaults: &ExecutionPolicy) -> Self {
+        self.defaults = Arc::new(defaults.clone());
+        self
+    }
+
+    pub(crate) fn fill_defaults(&self, plan: &mut RequestPlan) {
+        let (d, o) = (&self.defaults, &mut plan.options);
+        if o.protocol.is_none() && plan.target.protocol == ProtocolPreference::default() {
+            o.protocol = d.protocol;
+        }
+        // A fingerprint has a TLS profile of its own, so the two belong together.
+        if o.tls_profile.is_none() && o.client_fingerprint.is_none() {
+            o.tls_profile.clone_from(&d.tls_profile);
+            o.client_fingerprint.clone_from(&d.client_fingerprint);
+        }
+        if o.proxy.is_none() {
+            o.proxy.clone_from(&d.proxy);
+        }
+        if let Some(timeouts) = d.timeouts.as_ref().filter(|_| o.timeouts == TimeoutConfig::default()) {
+            o.timeouts = timeouts.clone();
+        }
+        if let Some(socket) = d.socket_opts.as_ref().filter(|_| o.socket_opts == SocketOptions::default()) {
+            o.socket_opts = socket.clone();
         }
     }
 
@@ -569,6 +600,7 @@ impl HttpEngine for DefaultHttpEngine {
         }
 
         let mut current_plan = ctx.plan;
+        self.fill_defaults(&mut current_plan);
         let max_hops = match current_plan.options.redirects {
             RedirectPolicy::FollowNone => 0,
             RedirectPolicy::Follow { max_hops, .. } => max_hops,
@@ -621,6 +653,25 @@ impl HttpEngine for DefaultHttpEngine {
         target: &Target,
         opts: ConnectOptions,
     ) -> Result<Box<dyn PinnedConnection>, EngineError> {
+        let mut plan = RequestPlan::new(target.clone(), WireRequest::get("/"));
+        plan.options.timeouts = opts.timeouts;
+        plan.options.tls_profile = opts.tls_profile;
+        plan.options.proxy = opts.proxy;
+        plan.options.socket_opts = opts.socket_opts;
+        self.fill_defaults(&mut plan);
+        if let Some(protocol) = plan.options.protocol {
+            plan.target.protocol = protocol;
+        }
+        let fingerprint = plan.options.client_fingerprint;
+        let opts = ConnectOptions {
+            timeouts: plan.options.timeouts,
+            tls_profile: plan.options.tls_profile.or_else(|| fingerprint.as_ref().map(|f| f.tls.clone())),
+            http2_profile: opts.http2_profile.or_else(|| fingerprint.as_ref().map(|f| f.http2.clone())),
+            http3_profile: opts.http3_profile.or_else(|| fingerprint.map(|f| f.http3)),
+            proxy: plan.options.proxy,
+            socket_opts: plan.options.socket_opts,
+        };
+        let target = &plan.target;
         if target.protocol == ProtocolPreference::Http3Only {
             if target.scheme != Scheme::Https {
                 return Err(engine_h3::unsupported_error());

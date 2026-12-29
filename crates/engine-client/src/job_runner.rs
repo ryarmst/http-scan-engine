@@ -11,11 +11,11 @@ use chrono::Utc;
 use engine_core::{
     apply_derived_fields, evaluate_all_criteria, validate_criterion, AppliedPayload, BatchResult,
     CombinatorMode, ConnectOptions, EngineError, EngineEvent, EvalContext, ExchangeId,
-    ExchangeRecord, JobId, JobSnapshot, JobState, JobSummary, MaterializeContext, PauseReason,
+    ExchangeRecord, ExecutionPolicy, InsertionPoint, JobId, JobSnapshot, JobState, JobSummary, MaterializeContext, PauseReason,
     PayloadSource, RatePolicy, RequestOptions, RequestPlan, RetentionPolicy, SafetyPolicy,
-    ScanJobSpec, ScopeGuardrail,
-    SessionSlotUpdate, SkippedTarget, SyncStrategy, Target, TemplateTarget, TriggerAction,
-    TriggerHit, TriggerRule, WorkloadSpec,
+    ScanJobSpec, ScopeGuardrail, SessionSlotSpec, SessionSlotState, SessionSlotUpdate,
+    SkippedTarget, SyncStrategy, Target, TemplateTarget, TriggerAction,
+    TriggerHit, TriggerRule, WireRequest, WorkloadSpec,
 };
 use sha2::{Digest, Sha256};
 use serde::Serialize;
@@ -31,7 +31,7 @@ use crate::rate::{
 };
 use crate::retention::Keep;
 use crate::safety::{HealthDecision, HealthMonitor};
-use crate::session::{SessionSlotManager, SlotObserveOutcome};
+use crate::session::{dress, SessionSlotManager, SlotObserveOutcome};
 use crate::sinks::ExchangeSink;
 use crate::HttpEngine;
 
@@ -414,12 +414,12 @@ impl ScanContext {
 
         if let Some(slot_id) = plan.options.session_slot.clone() {
             if self.inner.slots.has_slot(&slot_id) {
-                let (updated, _) = self
+                let own = self
                     .inner
                     .slots
-                    .apply_slot(&slot_id, plan.request.clone(), &mut mat_ctx)
+                    .apply_slot(&slot_id, &plan.target, plan.request.clone(), &mut mat_ctx)
                     .await?;
-                plan.request = updated;
+                plan.request = own.request;
             }
         }
 
@@ -452,13 +452,13 @@ impl ScanContext {
     pub(crate) async fn send_with_payloads(
         &self,
         base_plan: RequestPlan,
-        applied_payloads: Vec<AppliedPayload>,
+        payloads: Payloads,
         run_vars: &BTreeMap<String, String>,
     ) -> Result<ExchangeRecord, EngineError> {
         let mut attempted = None;
         let options = base_plan.options.clone();
         let sent = self
-            .try_send(base_plan, &applied_payloads, run_vars, &mut attempted)
+            .try_send(base_plan, &payloads, run_vars, &mut attempted)
             .await;
         match (sent, attempted) {
             (Ok(rec), _) => {
@@ -468,7 +468,7 @@ impl ScanContext {
             }
             (Err(err), Some((plan, started))) => {
                 let took = started.map_or(Duration::ZERO, |s| s.elapsed());
-                self.record_failure(&plan, applied_payloads, &err, took).await?;
+                self.record_failure(&plan, applied(&payloads), &err, took).await?;
                 Err(err)
             }
             // The job was stopped before this request's turn came.
@@ -481,7 +481,7 @@ impl ScanContext {
     async fn try_send(
         &self,
         base_plan: RequestPlan,
-        applied_payloads: &[AppliedPayload],
+        payloads: &Payloads,
         run_vars: &BTreeMap<String, String>,
         attempted: &mut Option<(RequestPlan, Option<Instant>)>,
     ) -> Result<ExchangeRecord, EngineError> {
@@ -508,8 +508,9 @@ impl ScanContext {
 
             // Deterministic Materialization Pipeline:
             // 1. SessionSlot placements + cookies + $slot.* vars
-            // 2. DerivedFields (post-insertion HMAC / timestamp / UUID)
-            // 3. Job ScopeGuardrail & SafetyClass check
+            // 2. Payloads, so that they can change what the slot put there
+            // 3. DerivedFields (post-insertion HMAC / timestamp / UUID)
+            // 4. Job ScopeGuardrail & SafetyClass check
             let mut plan = base_plan.clone();
             let mut mat_ctx = MaterializeContext::default();
             for (k, v) in self.inner.job_vars.lock().await.iter() {
@@ -523,18 +524,22 @@ impl ScanContext {
                 }
             }
 
-            let mut slot_gen = 0u64;
+            let mut session = None;
             if let Some(slot_id) = &slot_opt {
                 if self.inner.slots.has_slot(slot_id) {
-                    let (updated, gen) = self
+                    let own = self
                         .inner
                         .slots
-                        .apply_slot(slot_id, plan.request, &mut mat_ctx)
+                        .apply_slot(slot_id, &plan.target, plan.request, &mut mat_ctx)
                         .await?;
-                    plan.request = updated;
-                    slot_gen = gen;
+                    plan.request = own.request.clone();
+                    session = Some(own);
                 }
             }
+            plan.request = insert(plan.request, payloads)?;
+            let slot_gen = session.as_ref().map_or(0, |s| s.generation);
+            let changed = !payloads.is_empty()
+                && session.is_some_and(|s| s.is_changed_in(&plan.target, &plan.request));
 
             let mut all_derived = self.inner.default_derived.clone();
             all_derived.extend(std::mem::take(&mut plan.derived_fields));
@@ -588,6 +593,8 @@ impl ScanContext {
                                 .observe_response(
                                     slot_id,
                                     slot_gen,
+                                    &plan,
+                                    changed,
                                     resp,
                                     &rec.metrics,
                                     &self.inner.engine,
@@ -625,7 +632,7 @@ impl ScanContext {
                     // Populate job metadata & sequence.
                     rec.job_id = Some(self.inner.job_id);
                     rec.sequence = self.inner.sequence.fetch_add(1, Ordering::Relaxed);
-                    rec.applied_payloads = applied_payloads.to_vec();
+                    rec.applied_payloads = applied(payloads);
 
                     // Evaluate inline TriggerRules (unified WASMS Criteria).
                     if let Some(resp) = &rec.response {
@@ -938,6 +945,13 @@ impl JobHandle {
         Ok(())
     }
 
+    /// What a slot holds now. Works after the job has ended, too.
+    pub async fn session_slot(&self, slot_id: &str) -> Result<SessionSlotState, EngineError> {
+        self.inner.slots.state(slot_id).await.ok_or_else(|| {
+            EngineError::InvalidTarget(format!("unknown session_slot '{slot_id}'"))
+        })
+    }
+
     pub async fn cancel(&self) -> Result<(), EngineError> {
         self.inner.cancelled.store(true, Ordering::SeqCst);
         self.inner.slots.unblock_all_for_cancel().await;
@@ -1018,8 +1032,8 @@ async fn resolve_payload_sets(
     Ok(out)
 }
 
-/// The requests of a job as they are sent, except for what session slots, derived fields and default
-/// fields add when a request's turn comes.
+/// The requests of a job as they are sent, except for derived fields and for what changes in the
+/// session slots while the job runs.
 #[derive(Clone, Debug, Serialize)]
 pub struct ExpandedJob {
     /// In the order in which the job sends them. `attribution.payload_index` has the payload.
@@ -1035,13 +1049,59 @@ pub(crate) async fn expand_job(spec: &ScanJobSpec, payload_store: &PayloadStore)
     let plans = plans.ok_or_else(|| {
         EngineError::InvalidTarget("only requests and templates are known before the job runs".into())
     })?;
-    Ok(ExpandedJob {
-        requests: plans.into_iter().map(|(plan, _)| plan).collect(),
-        skipped_targets,
-    })
+    let requests = plans
+        .into_iter()
+        .map(|(mut plan, payloads)| {
+            plan.request = with_payloads(&plan, &payloads, slot_of(&plan, &spec.session_slots))?;
+            Ok(plan)
+        })
+        .collect::<Result<_, EngineError>>()?;
+    Ok(ExpandedJob { requests, skipped_targets })
 }
 
-type BuiltPlans = Vec<(RequestPlan, Vec<AppliedPayload>)>;
+/// Payloads with their places. They go into a request after its session, which would replace them.
+type Payloads = Vec<(Arc<InsertionPoint>, Bytes)>;
+type BuiltPlans = Vec<(RequestPlan, Payloads)>;
+
+fn applied(payloads: &Payloads) -> Vec<AppliedPayload> {
+    let one = |(point, payload): &(Arc<InsertionPoint>, Bytes)| AppliedPayload {
+        insertion_point_id: point.id.clone(),
+        payload: payload.clone(),
+    };
+    payloads.iter().map(one).collect()
+}
+
+fn insert(mut request: WireRequest, payloads: &Payloads) -> Result<WireRequest, EngineError> {
+    for (point, payload) in payloads {
+        request = request.apply_insertions(&[(point, payload)])?;
+    }
+    Ok(request)
+}
+
+fn slot_of<'a>(plan: &RequestPlan, slots: &'a [SessionSlotSpec]) -> Option<&'a SessionSlotSpec> {
+    let id = plan.options.session_slot.as_ref()?;
+    slots.iter().find(|s| s.slot_id == *id)
+}
+
+/// The request as it is sent while the slot has its first values.
+fn with_payloads(
+    plan: &RequestPlan,
+    payloads: &Payloads,
+    slot: Option<&SessionSlotSpec>,
+) -> Result<WireRequest, EngineError> {
+    let Some(slot) = slot else {
+        return insert(plan.request.clone(), payloads);
+    };
+    let own = |r| dress(&slot.placements, &slot.cookies, &plan.target, r);
+    let request = insert(own(plan.request.clone())?, payloads)?;
+    if !slot.suspect_expired.is_empty() && slot.verify_session.is_none() && !payloads.is_empty() && own(request.clone())? != request {
+        return Err(EngineError::Insertion(format!(
+            "the payload changes a value of the session slot '{}', which needs verify_session to tell a refused payload from an expired session",
+            slot.slot_id
+        )));
+    }
+    Ok(request)
+}
 
 /// `None` for a workload whose requests depend on responses.
 fn expand_workload(
@@ -1066,12 +1126,12 @@ fn expand_workload(
                 payload_set_refs: payload_set_refs.clone(),
                 attack_mode: *attack_mode,
             };
-            Some(expand_target(&target, resolved_payloads, baseline.as_ref())?)
+            Some(expand_target(&target, resolved_payloads, baseline.as_ref(), slot_of(&target.base, &spec.session_slots))?)
         }
         WorkloadSpec::MultiTemplated { targets, baseline } => {
             let mut plans = Vec::new();
             for (index, target) in targets.iter().enumerate() {
-                match expand_target(target, resolved_payloads, baseline.as_ref()) {
+                match expand_target(target, resolved_payloads, baseline.as_ref(), slot_of(&target.base, &spec.session_slots)) {
                     Ok(more) => plans.extend(more),
                     Err(e) => skipped_targets.push(SkippedTarget {
                         index,
@@ -1120,7 +1180,7 @@ pub async fn spawn_scan_job(
         spec.safety.max_safety_class,
     )?;
     // Also holds for what a job sends without asking here first, such as redirects and session checks.
-    let engine = engine.within(guardrail.clone());
+    let engine = engine.within(guardrail.clone()).with_defaults(&spec.execution);
 
     // Built before the job starts, so that a template which can't be filled is refused here.
     let (mut plans, skipped_targets) = expand_workload(&spec, &resolved_payloads)?;
@@ -1264,6 +1324,7 @@ pub struct ProgramJobConfig {
     pub rate: RatePolicy,
     pub safety: SafetyPolicy,
     pub session_slots: Vec<engine_core::SessionSlotSpec>,
+    pub execution: ExecutionPolicy,
     pub retention: RetentionPolicy,
 }
 
@@ -1275,6 +1336,7 @@ impl ProgramJobConfig {
             rate: RatePolicy::default(),
             safety: SafetyPolicy::safe_default(),
             session_slots: Vec::new(),
+            execution: ExecutionPolicy::default(),
             retention: RetentionPolicy::default(),
         }
     }
@@ -1299,6 +1361,11 @@ impl ProgramJobConfig {
         self
     }
 
+    pub fn with_execution(mut self, execution: ExecutionPolicy) -> Self {
+        self.execution = execution;
+        self
+    }
+
     pub fn with_retention(mut self, retention: RetentionPolicy) -> Self {
         self.retention = retention;
         self
@@ -1318,7 +1385,7 @@ pub async fn spawn_scan_program(
         &config.safety.scope_excludes,
         config.safety.max_safety_class,
     )?;
-    let engine = engine.within(guardrail.clone());
+    let engine = engine.within(guardrail.clone()).with_defaults(&config.execution);
     let job_id = config.job_id.unwrap_or_default();
     let (events_tx, _) = broadcast::channel(512);
     let auto_tune_ctrl = config
@@ -1347,7 +1414,7 @@ pub async fn spawn_scan_program(
         health: Mutex::new(HealthMonitor::new(config.safety.clone())),
         guardrail,
         triggers: Vec::new(),
-        default_derived: Vec::new(),
+        default_derived: config.execution.default_derived_fields,
         safety_policy: config.safety,
         retention: config.retention,
         state: Mutex::new((JobState::Running, None)),
@@ -1383,7 +1450,7 @@ pub async fn spawn_scan_program(
 
 async fn run_concurrent_plans(
     ctx: &ScanContext,
-    plans: Vec<(RequestPlan, Vec<AppliedPayload>)>,
+    plans: BuiltPlans,
 ) -> Result<(), EngineError> {
     let mut join_set = JoinSet::new();
 
@@ -1411,7 +1478,9 @@ fn expand_target(
     t: &TemplateTarget,
     payload_sets: &BTreeMap<String, Vec<String>>,
     baseline: Option<&engine_core::BaselinePolicy>,
-) -> Result<Vec<(RequestPlan, Vec<AppliedPayload>)>, EngineError> {
+    slot: Option<&SessionSlotSpec>,
+) -> Result<BuiltPlans, EngineError> {
+    let points: Vec<_> = t.insertion_points.iter().cloned().map(Arc::new).collect();
     let mut out = Vec::new();
 
     if let Some(bp) = baseline {
@@ -1437,7 +1506,7 @@ fn expand_target(
 
     let mut mutated_count = 0usize;
     let push_mutated =
-        |out: &mut Vec<(RequestPlan, Vec<AppliedPayload>)>,
+        |out: &mut BuiltPlans,
          mutated_count: &mut usize,
          assignments: Vec<(usize, &str, usize, &String)>|
          -> Result<(), EngineError> {
@@ -1451,12 +1520,9 @@ fn expand_target(
                 }
             }
             let mut plan = t.base.clone();
-            let mut applied = Vec::with_capacity(assignments.len());
+            let mut payloads = Vec::with_capacity(assignments.len());
             for (ip_idx, set_ref, p_idx, payload) in &assignments {
-                let ip = &t.insertion_points[*ip_idx];
-                plan.request = plan
-                    .request
-                    .apply_insertions(&[(ip, payload.as_bytes())])?;
+                let ip = &points[*ip_idx];
                 if plan.attribution.parameter_name.is_none() {
                     plan.attribution.parameter_name =
                         ip.parameter_name.clone().or_else(|| Some(ip.id.clone()));
@@ -1467,13 +1533,12 @@ fn expand_target(
                     "sha256:{}",
                     hex::encode(Sha256::digest(payload.as_bytes()))
                 ));
-                applied.push(AppliedPayload {
-                    insertion_point_id: ip.id.clone(),
-                    payload: Bytes::copy_from_slice(payload.as_bytes()),
-                });
+                payloads.push((ip.clone(), Bytes::copy_from_slice(payload.as_bytes())));
             }
+            // Inserted when the request's turn comes. Trying it now shows whether that will work.
+            with_payloads(&plan, &payloads, slot)?;
             *mutated_count += 1;
-            out.push((plan, applied));
+            out.push((plan, payloads));
             Ok(())
         };
 

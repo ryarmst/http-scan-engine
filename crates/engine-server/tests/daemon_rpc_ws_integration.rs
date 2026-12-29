@@ -676,3 +676,64 @@ async fn daemon_ws_rpc_connect_send_burst_recv_and_close() {
     .await;
     assert_eq!(close_res["result"]["closed"], true);
 }
+
+/// What a job holds at first and at the end can be asked for, and no credential gets into the
+/// table of jobs.
+#[tokio::test]
+async fn sessions_can_be_read_back_and_are_not_saved_with_the_job() {
+    let target = Target::http("127.0.0.1", spawn_target_server().await.port());
+    let token = "slot-token";
+    let folder = std::env::temp_dir().join(engine_core::JobId::new().prefixed());
+    std::fs::create_dir(&folder).unwrap();
+    let database = folder.join("engine.sqlite");
+    let (app, state) = build_app(ServerConfig {
+        auth_token: token.into(),
+        sqlite_path: Some(database.display().to_string()),
+        ..ServerConfig::default()
+    })
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = HttpEngineBuilder::new().build().unwrap();
+
+    let mut plan = RequestPlan::new(target, WireRequest::get("/a").with_header("Authorization", "Bearer SECRET1"));
+    plan.options.session_slot = Some("alice".into());
+    let spec = json!({
+        "schema_version": SCAN_IR_VERSION,
+        "name": "slots",
+        "session_slots": [{
+            "slot_id": "alice",
+            "placements": [{
+                "target": { "id": "t", "path": [{ "kind": "header_value", "name": "X-Key" }] },
+                "value": "SECRET2",
+            }],
+            "vars": { "v": "SECRET3" },
+            "cookies": [{ "name": "s", "value": "SECRET4", "domain": "127.0.0.1", "httpOnly": true, "sameSite": "Lax" }],
+        }],
+        "workload": { "type": "requests", "items": [plan] },
+    });
+    let built = rpc_call(&client, port, token, "jobs.expand", json!({ "spec": spec })).await;
+    assert_eq!(built["result"]["requests"].as_array().map(Vec::len), Some(1), "{built}");
+    let created = rpc_call(&client, port, token, "jobs.create", json!({ "spec": spec })).await;
+    let id = created["result"]["jobId"].as_str().unwrap_or_else(|| panic!("{created}")).to_string();
+    for _ in 0..200 {
+        let now = rpc_call(&client, port, token, "jobs.get", json!({ "jobId": id })).await;
+        if now["result"]["state"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let slot = rpc_call(&client, port, token, "jobs.getSessionSlot", json!({ "jobId": id, "slotId": "alice" })).await;
+    let cookie = &slot["result"]["cookies"][0];
+    assert_eq!((&cookie["value"], &cookie["httpOnly"], &cookie["sameSite"]), (&json!("SECRET4"), &json!(true), &json!("Lax")), "{slot}");
+    let none = rpc_call(&client, port, token, "jobs.getSessionSlot", json!({ "jobId": id, "slotId": "bob" })).await;
+    assert!(none["error"]["message"].as_str().unwrap().contains("bob"), "{none}");
+
+    let (_, _, saved) = state.sqlite.load_checkpoint(&id).unwrap().unwrap();
+    assert!(saved.contains("slots") && !saved.contains("SECRET"), "{saved}");
+    std::fs::remove_dir_all(folder).unwrap();
+}

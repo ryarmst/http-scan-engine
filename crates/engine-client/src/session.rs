@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use engine_core::{
     evaluate_all_criteria, EngineError, EvalContext, ExchangeMetrics, InsertionPoint,
-    LocatorStep, MaterializeContext, SessionPlacement, SessionSlotSpec, SessionSlotUpdate,
-    WireRequest, WireResponse,
+    LocatorStep, MaterializeContext, RequestPlan, SessionPlacement, SessionSlotSpec,
+    SessionSlotState, SessionSlotUpdate, SlotCookie, Target, WireRequest, WireResponse,
 };
 use tokio::sync::{Mutex, Notify};
 
+use crate::cookies::{cookies_for, receive};
 use crate::engine::DefaultHttpEngine;
 use crate::HttpEngine;
 
@@ -32,11 +33,50 @@ struct SlotInner {
     spec: SessionSlotSpec,
     placements: Vec<SessionPlacement>,
     vars: BTreeMap<String, String>,
-    cookies: BTreeMap<String, String>,
+    cookies: Vec<SlotCookie>,
     established_at: Instant,
     generation: u64,
     paused: bool,
     pause_reason: Option<String>,
+}
+
+/// Puts the values of a session into a request. Doing it twice changes nothing more.
+pub(crate) fn dress(
+    placements: &[SessionPlacement],
+    cookies: &[SlotCookie],
+    target: &Target,
+    mut req: WireRequest,
+) -> Result<WireRequest, EngineError> {
+    for p in placements {
+        let mut to = p.origins.iter().filter_map(|o| Target::from_url(o).ok());
+        if p.origins.is_empty() || to.any(|(t, _)| t.origin_url().eq_ignore_ascii_case(&target.origin_url())) {
+            req = req.apply_insertions(&[(&p.target, &p.value)])?;
+        }
+    }
+    for c in cookies_for(cookies, target, &target.url_of(&req)) {
+        let ip = InsertionPoint::simple(
+            format!("slot-cookie-{}", c.name),
+            LocatorStep::CookieValue { name: c.name.clone() },
+        );
+        req = req.apply_insertions(&[(&ip, c.value.as_bytes())])?;
+    }
+    Ok(req)
+}
+
+/// A request with a session, and the values it got.
+pub struct WithSession {
+    pub request: WireRequest,
+    pub generation: u64,
+    placements: Vec<SessionPlacement>,
+    cookies: Vec<SlotCookie>,
+}
+
+impl WithSession {
+    /// Whether `req` has another value where the slot put its own, because a payload changed it.
+    /// Its response says nothing about the real session.
+    pub fn is_changed_in(&self, target: &Target, req: &WireRequest) -> bool {
+        dress(&self.placements, &self.cookies, target, req.clone()).is_ok_and(|own| own != *req)
+    }
 }
 
 struct SlotHandle {
@@ -58,6 +98,7 @@ impl SessionSlotManager {
             let id = spec.slot_id.clone();
             let placements = spec.placements.clone();
             let vars = spec.vars.clone();
+            let cookies = spec.cookies.clone();
             map.insert(
                 id,
                 Arc::new(SlotHandle {
@@ -65,7 +106,7 @@ impl SessionSlotManager {
                         spec,
                         placements,
                         vars,
-                        cookies: BTreeMap::new(),
+                        cookies,
                         established_at: Instant::now(),
                         generation: 0,
                         paused: false,
@@ -118,13 +159,14 @@ impl SessionSlotManager {
     }
 
     /// Apply slot placements, slot cookies, and slot variables to `req` and `ctx`.
-    /// Returns the slot's current `generation` (used to detect concurrent refresh while in flight).
+    /// The `generation` shows later whether the slot was refreshed while the request was in flight.
     pub async fn apply_slot(
         &self,
         slot_id: &str,
-        mut req: WireRequest,
+        target: &Target,
+        req: WireRequest,
         ctx: &mut MaterializeContext,
-    ) -> Result<(WireRequest, u64), EngineError> {
+    ) -> Result<WithSession, EngineError> {
         let Some(handle) = self.slots.get(slot_id) else {
             return Err(EngineError::InvalidTarget(format!(
                 "unknown session_slot '{slot_id}'"
@@ -133,51 +175,42 @@ impl SessionSlotManager {
 
         self.wait_until_active(slot_id).await;
 
-        let (placements, cookies, vars, gen, use_jar) = {
+        let (placements, cookies, vars, generation) = {
             let st = handle.state.lock().await;
-            (
-                st.placements.clone(),
-                st.cookies.clone(),
-                st.vars.clone(),
-                st.generation,
-                st.spec.cookie_jar,
-            )
+            (st.placements.clone(), st.cookies.clone(), st.vars.clone(), st.generation)
         };
-
         for (k, v) in vars {
             ctx.slot_vars.insert(k, v);
         }
+        let request = dress(&placements, &cookies, target, req)?;
+        Ok(WithSession { request, generation, placements, cookies })
+    }
 
-        // Apply configured credential placements into any request location.
-        for p in &placements {
-            req = req.apply_insertions(&[(&p.target, &p.value)])?;
-        }
-
-        // Apply slot-scoped cookie jar entries (without overwriting explicitly placed cookies
-        // unless set in jar).
-        if use_jar && !cookies.is_empty() {
-            for (cname, cval) in &cookies {
-                let ip = InsertionPoint::simple(
-                    format!("slot-cookie-{cname}"),
-                    LocatorStep::CookieValue {
-                        name: cname.clone(),
-                    },
-                );
-                req = req.apply_insertions(&[(&ip, cval.as_bytes())])?;
-            }
-        }
-
-        Ok((req, gen))
+    /// What the slot holds now, also after the job has ended.
+    pub async fn state(&self, slot_id: &str) -> Option<SessionSlotState> {
+        let st = self.slots.get(slot_id)?.state.lock().await;
+        Some(SessionSlotState {
+            placements: st.placements.clone(),
+            vars: st.vars.clone(),
+            cookies: st.cookies.clone(),
+            paused: st.paused.then(|| st.pause_reason.clone().unwrap_or_default()),
+        })
     }
 
     /// Inspect a response received on `slot_id`:
     /// 1. Updates slot CookieJar from `Set-Cookie`.
     /// 2. Checks proactive TTL expiry or `suspect_expired` criteria.
     /// 3. Runs single-flight `verify_session` check before pausing the slot.
+    ///
+    /// `changed` says that a payload replaced a value of the slot. The cookies that come back then
+    /// belong to nobody.
+    #[allow(clippy::too_many_arguments)]
     pub async fn observe_response(
         &self,
         slot_id: &str,
         sent_generation: u64,
+        sent: &RequestPlan,
+        changed: bool,
         resp: &WireResponse,
         metrics: &ExchangeMetrics,
         engine: &DefaultHttpEngine,
@@ -186,13 +219,13 @@ impl SessionSlotManager {
             return Ok(SlotObserveOutcome::Ok);
         };
 
-        let (suspect_rules, verify_cfg, state_id, ttl_expired, use_jar, vars_snap) = {
+        let (suspect_rules, verify_cfg, state_id, ttl_expired, vars_snap) = {
             let mut st = handle.state.lock().await;
-            if st.spec.cookie_jar {
+            // A response that was on its way during a renewal belongs to the old session.
+            if st.spec.cookie_jar && !changed && st.generation == sent_generation {
+                let url = sent.effective_url();
                 for h in resp.headers_named(b"set-cookie") {
-                    if let Some((name, val)) = parse_set_cookie_pair(&h.value_str_lossy()) {
-                        st.cookies.insert(name, val);
-                    }
+                    receive(&mut st.cookies, &sent.target, &url, &h.value_str_lossy());
                 }
             }
             let ttl_expired = match st.spec.expires_after_secs {
@@ -208,11 +241,9 @@ impl SessionSlotManager {
                 st.spec.verify_session.clone(),
                 st.spec.state_id.clone(),
                 ttl_expired,
-                st.spec.cookie_jar,
                 st.vars.clone(),
             )
         };
-        let _ = use_jar;
 
         let suspect_matched = if !suspect_rules.is_empty() {
             let eval_ctx = EvalContext {
@@ -259,36 +290,22 @@ impl SessionSlotManager {
         // from an expected 401/403 authorization denial!
         if let Some(verify) = verify_cfg {
             let mut verify_plan = verify.request.clone();
-            let (placements, cookies, vars, use_jar) = {
+            let (placements, cookies, vars) = {
                 let st = handle.state.lock().await;
-                (
-                    st.placements.clone(),
-                    st.cookies.clone(),
-                    st.vars.clone(),
-                    st.spec.cookie_jar,
-                )
+                (st.placements.clone(), st.cookies.clone(), st.vars.clone())
             };
-            for p in &placements {
-                verify_plan.request = verify_plan
-                    .request
-                    .apply_insertions(&[(&p.target, &p.value)])?;
-            }
-            if use_jar {
-                for (cname, cval) in &cookies {
-                    let ip = InsertionPoint::simple(
-                        format!("verify-cookie-{cname}"),
-                        LocatorStep::CookieValue {
-                            name: cname.clone(),
-                        },
-                    );
-                    verify_plan.request = verify_plan
-                        .request
-                        .apply_insertions(&[(&ip, cval.as_bytes())])?;
-                }
-            }
+            verify_plan.request = dress(&placements, &cookies, &verify_plan.target, verify_plan.request)?;
 
+            let (target, url) = (verify_plan.target.clone(), verify_plan.effective_url());
             if let Ok(vrec) = engine.send(verify_plan).await {
                 if let Some(vresp) = &vrec.response {
+                    let mut st = handle.state.lock().await;
+                    if st.spec.cookie_jar && st.generation == sent_generation {
+                        for h in vresp.headers_named(b"set-cookie") {
+                            receive(&mut st.cookies, &target, &url, &h.value_str_lossy());
+                        }
+                    }
+                    drop(st);
                     let vctx = EvalContext {
                         response: Some(vresp),
                         metrics: &vrec.metrics,
@@ -355,9 +372,7 @@ impl SessionSlotManager {
                 }
             }
             if let Some(cookies) = update.cookies {
-                for (k, v) in cookies {
-                    st.cookies.insert(k, v);
-                }
+                st.cookies = cookies;
             }
             if let Some(ttl) = update.reset_ttl_secs {
                 st.spec.expires_after_secs = Some(ttl);
@@ -407,5 +422,6 @@ pub fn header_placement(header_name: &'static [u8], value: impl Into<Bytes>) -> 
             },
         ),
         value: value.into(),
+        origins: Vec::new(),
     }
 }

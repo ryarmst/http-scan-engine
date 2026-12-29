@@ -644,7 +644,21 @@ pub struct SqliteSink {
 }
 
 impl SqliteSink {
+    /// Only the owner can read the file, because results contain live sessions. SQLite gives its
+    /// `-wal` and `-shm` files the same rights.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, EngineError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let file = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| EngineError::Transport(format!("SQLite open failed: {e}")))?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| EngineError::Transport(format!("SQLite file can't be made private: {e}")))?;
+        }
         let conn = Connection::open(path)
             .map_err(|e| EngineError::Transport(format!("SQLite open failed: {e}")))?;
         Self::init(conn)
@@ -663,6 +677,7 @@ impl SqliteSink {
             PRAGMA synchronous = NORMAL;
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -16000;
+            PRAGMA secure_delete = ON;
 
             CREATE TABLE IF NOT EXISTS exchanges (
                 exchange_id TEXT PRIMARY KEY,
@@ -718,6 +733,9 @@ impl SqliteSink {
             "#,
         )
         .map_err(|e| EngineError::Transport(format!("SQLite schema init failed: {e}")))?;
+        // Earlier versions saved the whole job here, with its credentials. Nothing reads it.
+        conn.execute("UPDATE job_checkpoints SET spec_json = '{}' WHERE instr(spec_json, '\"workload\"') > 0", [])
+            .map_err(|e| EngineError::Transport(format!("SQLite cleanup failed: {e}")))?;
         // Databases from before these columns existed.
         for column in ["resent", "body_truncated"] {
             if conn.prepare(&format!("SELECT {column} FROM exchanges")).is_err() {

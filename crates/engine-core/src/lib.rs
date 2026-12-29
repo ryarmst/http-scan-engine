@@ -22,7 +22,7 @@ pub use job::{
     HealthSnapshot, JobSnapshot, JobState, JobSummary, LatencyDriftRule, LatencyStat, MetricField,
     PayloadIterationSpec, PayloadSource, PauseReason, RateBudget, RateBudgetKey, RatePolicy,
     RunOutcome, SafetyPolicy, ScanJobSpec, ScriptLanguage, ScriptLimits, ScriptSpec,
-    SessionPlacement, SessionSlotSpec, SessionSlotUpdate, SessionVerifyCheck, SkippedTarget,
+    SessionPlacement, SessionSlotSpec, SessionSlotState, SessionSlotUpdate, SessionVerifyCheck, SkippedTarget, SlotCookie,
     SlotConnectionAffinity, StepAction, StepBinding, TemplateTarget, TemplatedStepRequest,
     TransitionAction, TransitionRule, TriggerAction, TriggerRule, ValueTransform, VarScope,
     WorkloadSpec, SCAN_IR_VERSION,
