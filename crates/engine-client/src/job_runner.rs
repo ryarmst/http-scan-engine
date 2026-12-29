@@ -84,7 +84,14 @@ impl JobControlInner {
 
     async fn set_state(&self, new_state: JobState, reason: Option<PauseReason>) {
         let detail = reason.as_ref().map(|r| format!("{}: {}", r.source, r.detail));
-        *self.state.lock().await = (new_state, reason);
+        {
+            let mut state = self.state.lock().await;
+            // A job that has ended can't be paused or resumed. It would look unfinished for good.
+            if matches!(new_state, JobState::Running | JobState::Paused) && state.0.has_ended() {
+                return;
+            }
+            *state = (new_state, reason);
+        }
         self.emit(EngineEvent::JobLifecycle {
             job_id: self.job_id,
             state: new_state,

@@ -820,6 +820,12 @@ pub enum JobState {
     Failed,
 }
 
+impl JobState {
+    pub fn has_ended(self) -> bool {
+        !matches!(self, Self::Pending | Self::Running | Self::Paused)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CircuitState {
