@@ -425,7 +425,7 @@ async fn results_name_their_payload_and_test_and_can_be_filtered_by_them() {
 }
 
 #[tokio::test]
-async fn a_job_that_has_ended_cannot_be_paused_or_resumed() {
+async fn a_job_that_has_ended_cannot_be_paused_resumed_or_cancelled() {
     let target = spawn_target().await;
     let engine = HttpEngineBuilder::new().build().unwrap();
     let sink = Arc::new(SqliteSink::open_in_memory().unwrap());
@@ -433,8 +433,16 @@ async fn a_job_that_has_ended_cannot_be_paused_or_resumed() {
     let handle = engine.start_job(spec, sink).await.unwrap();
     assert_eq!(ended(&handle).await.state, JobState::Completed);
 
+    let health = |s: JobSnapshot| serde_json::to_value(s.health).unwrap();
+    let before = health(handle.status().await);
+    let mut events = handle.subscribe();
     handle.pause(PauseReason::operator("too late")).await.unwrap();
     assert_eq!(handle.status().await.state, JobState::Completed);
     handle.resume().await.unwrap();
     assert_eq!(handle.status().await.state, JobState::Completed);
+    handle.cancel().await.unwrap();
+    assert_eq!(handle.status().await.state, JobState::Completed);
+    assert_eq!(health(handle.status().await), before);
+    assert!(events.try_recv().is_err(), "nothing has changed, so there is no event");
+    assert_eq!(handle.wait().await.unwrap().final_state, JobState::Completed);
 }

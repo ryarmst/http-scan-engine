@@ -82,16 +82,28 @@ impl JobControlInner {
         let _ = self.sink.on_event(&event).await;
     }
 
-    async fn set_state(&self, new_state: JobState, reason: Option<PauseReason>) {
-        let detail = reason.as_ref().map(|r| format!("{}: {}", r.source, r.detail));
+    /// Changes the state of a job that hasn't ended. Gives whether it did. After the end, a pause or a resume would
+    /// make the job look unfinished for good, and a cancel would hide how it really ended.
+    async fn set_state(&self, new_state: JobState, reason: Option<PauseReason>) -> bool {
         {
             let mut state = self.state.lock().await;
-            // A job that has ended can't be paused or resumed. It would look unfinished for good.
-            if matches!(new_state, JobState::Running | JobState::Paused) && state.0.has_ended() {
-                return;
+            if state.0.has_ended() {
+                return false;
             }
-            *state = (new_state, reason);
+            *state = (new_state, reason.clone());
         }
+        self.announce(new_state, reason).await;
+        true
+    }
+
+    /// Sets the final state, also over a `Cancelled` or `Aborted` that was set while the job was still winding down.
+    async fn set_final_state(&self, new_state: JobState, reason: Option<PauseReason>) {
+        *self.state.lock().await = (new_state, reason.clone());
+        self.announce(new_state, reason).await;
+    }
+
+    async fn announce(&self, new_state: JobState, reason: Option<PauseReason>) {
+        let detail = reason.map(|r| format!("{}: {}", r.source, r.detail));
         self.emit(EngineEvent::JobLifecycle {
             job_id: self.job_id,
             state: new_state,
@@ -153,7 +165,7 @@ impl JobControlInner {
         if let Some(e) = err {
             let message = e.to_string();
             *self.error.lock().await = Some(message.clone());
-            self.set_state(
+            self.set_final_state(
                 final_state,
                 Some(PauseReason {
                     source: "error".into(),
@@ -163,7 +175,7 @@ impl JobControlInner {
             .await;
             return Err(e);
         }
-        self.set_state(final_state, None).await;
+        self.set_final_state(final_state, None).await;
         Ok(JobSummary {
             job_id: self.job_id,
             name: self.name.clone(),
@@ -868,7 +880,10 @@ impl JobHandle {
     }
 
     pub async fn resume(&self) -> Result<(), EngineError> {
-        self.inner.health.lock().await.reset_after_resume();
+        // The health of a job that has ended stays as it was.
+        if !self.inner.state.lock().await.0.has_ended() {
+            self.inner.health.lock().await.reset_after_resume();
+        }
         self.inner.set_state(JobState::Running, None).await;
         Ok(())
     }
