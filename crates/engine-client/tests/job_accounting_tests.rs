@@ -11,7 +11,7 @@ use engine_client::{
 };
 use engine_core::{
     Attribution, CombinatorMode, EngineError, ExecutionPolicy, FlowSpec, FlowStep, InsertionPoint,
-    JobSnapshot, JobState, LocatorStep, PayloadSource, RatePolicy, RequestPlan, SafetyClass,
+    JobSnapshot, JobState, LocatorStep, PauseReason, PayloadSource, RatePolicy, RequestPlan, SafetyClass,
     SafetyPolicy, ScanJobSpec, StepAction, SyncStrategy, Target, TemplateTarget,
     TemplatedStepRequest, WireRequest, WorkloadSpec, SCAN_IR_VERSION,
 };
@@ -422,4 +422,27 @@ async fn results_name_their_payload_and_test_and_can_be_filtered_by_them() {
     assert_eq!((find(named("q")).len(), find(named("other")).len()), (3, 0));
     let filter = ExchangeQueryFilter { structure_hash: Some("0x0".into()), ..Default::default() };
     assert_eq!(find(filter).len(), 0);
+}
+
+#[tokio::test]
+async fn a_job_that_has_ended_cannot_be_paused_resumed_or_cancelled() {
+    let target = spawn_target().await;
+    let engine = HttpEngineBuilder::new().build().unwrap();
+    let sink = Arc::new(SqliteSink::open_in_memory().unwrap());
+    let spec = job(WorkloadSpec::Requests { items: vec![get(&target, "/a")] });
+    let handle = engine.start_job(spec, sink).await.unwrap();
+    assert_eq!(ended(&handle).await.state, JobState::Completed);
+
+    let health = |s: JobSnapshot| serde_json::to_value(s.health).unwrap();
+    let before = health(handle.status().await);
+    let mut events = handle.subscribe();
+    handle.pause(PauseReason::operator("too late")).await.unwrap();
+    assert_eq!(handle.status().await.state, JobState::Completed);
+    handle.resume().await.unwrap();
+    assert_eq!(handle.status().await.state, JobState::Completed);
+    handle.cancel().await.unwrap();
+    assert_eq!(handle.status().await.state, JobState::Completed);
+    assert_eq!(health(handle.status().await), before);
+    assert!(events.try_recv().is_err(), "nothing has changed, so there is no event");
+    assert_eq!(handle.wait().await.unwrap().final_state, JobState::Completed);
 }
