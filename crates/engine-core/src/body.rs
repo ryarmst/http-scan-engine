@@ -88,7 +88,8 @@ impl BodyCollector {
         collected.structure_hash = compute_structure_hash(content_type, &collected.stored_body);
         if collected.stored_body.len() > max_store_bytes {
             // A copy, because a slice would keep the whole body in memory.
-            collected.stored_body = Bytes::copy_from_slice(&collected.stored_body[..max_store_bytes]);
+            let end = cut_point(&collected.stored_body, max_store_bytes);
+            collected.stored_body = Bytes::copy_from_slice(&collected.stored_body[..end]);
             collected.truncated = true;
         }
         collected
@@ -173,6 +174,27 @@ impl BodyCollector {
             anomalies: self.anomalies,
         }
     }
+}
+
+/// Where to cut `body` to keep at most `max` bytes: up to three bytes earlier if a UTF-8 character
+/// would be split. Other bytes are cut exactly at `max`.
+pub fn cut_point(body: &[u8], max: usize) -> usize {
+    if body.len() <= max {
+        return body.len();
+    }
+    (max.saturating_sub(3)..max)
+        .rev()
+        .find(|&start| {
+            let length = match body[start] {
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                _ => return false,
+            };
+            let end = start + length;
+            end > max && body.get(start..end).is_some_and(|c| std::str::from_utf8(c).is_ok())
+        })
+        .unwrap_or(max)
 }
 
 fn stream_bounded_read<R: Read>(

@@ -6,7 +6,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
-use engine_client::{exchange_to_wasms_har, ExchangeQueryFilter, GroupField, HttpEngine, WasmsRedactionRules};
+use engine_client::{exchange_to_wasms_har, BucketOrder, ExchangeQueryFilter, GroupField, HttpEngine, WasmsRedactionRules};
 use engine_core::{
     ConnectOptions, RateBudget, RatePolicy, RequestPlan, SafetyPolicy, ScanJobSpec,
     SessionSlotUpdate, SyncStrategy, Target, SCAN_IR_VERSION,
@@ -374,10 +374,15 @@ async fn dispatch_rpc(
         // Takes the filter of `results.query` as well.
         "results.summary" => {
             let mut params = params;
-            let group_by = params
-                .as_object_mut()
-                .and_then(|p| p.remove("groupBy"))
-                .map_or(Ok(Vec::new()), serde_json::from_value::<Vec<GroupField>>)
+            let mut take = |names: &[&str]| {
+                let p = params.as_object_mut()?;
+                names.iter().find_map(|n| p.remove(*n))
+            };
+            let group_by: Vec<GroupField> = take(&["groupBy", "group_by"])
+                .map_or(Ok(Vec::new()), serde_json::from_value)
+                .map_err(bad_params)?;
+            let order: BucketOrder = take(&["order"])
+                .map_or(Ok(BucketOrder::default()), serde_json::from_value)
                 .map_err(bad_params)?;
             let mut filter: ExchangeQueryFilter =
                 serde_json::from_value(params).map_err(bad_params)?;
@@ -385,7 +390,7 @@ async fn dispatch_rpc(
                 .job_id
                 .ok_or_else(|| (-32602, "jobId is missing".to_string()))?;
             filter.job_id = Some(state.stored_job_id(&job_id).await.map_err(engine_err)?);
-            let summary = state.sqlite.summarize(&filter, &group_by).map_err(engine_err)?;
+            let summary = state.sqlite.summarize(&filter, &group_by, order).map_err(engine_err)?;
             serde_json::to_value(summary).map_err(ser_err)
         }
 

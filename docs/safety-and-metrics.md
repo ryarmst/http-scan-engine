@@ -227,4 +227,4 @@ The policy applies only to the stored record. **Triggers, extractors, hashes, si
 
 A request's own `max_response_body_bytes`, `max_decoded_body_bytes` and `capture_raw_wire` go before the policy. The cap on request bodies doesn't apply to raw requests, which are kept as they were sent. Triggers aren't checked for requests that are released together or sent on a pinned connection, so those are cut like any other.
 
-A record that was cut says so in `body_truncated` or `request_body_truncated`. The HAR export lists it in `truncated`, with the original size and hash.
+A body is cut up to three bytes earlier if the limit would split a UTF-8 character. A record that was cut says so in `body_truncated` or `request_body_truncated`. The HAR export lists it in `truncated`, with the original size and hash.

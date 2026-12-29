@@ -11,7 +11,7 @@ pub mod options;
 pub mod types;
 pub mod wire;
 
-pub use body::{BodyCollector, CollectedBody};
+pub use body::{cut_point, BodyCollector, CollectedBody};
 pub use criteria::{
     eval_simple_xpath, evaluate_all_criteria, evaluate_criterion, extract_jsonpath,
     find_xml_element_inner_span, find_xml_element_text, validate_criterion, EvalContext,

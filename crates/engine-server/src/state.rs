@@ -256,7 +256,8 @@ impl ServerState {
                     .with_job_id(job_id)
                     .with_rate(spec.rate)
                     .with_safety(spec.safety)
-                    .with_session_slots(spec.session_slots);
+                    .with_session_slots(spec.session_slots)
+                    .with_retention(spec.retention);
                 self.engine.start_program(cfg, program, fanout).await?
             }
             _ => self.engine.start_job(spec, fanout).await?,

@@ -276,10 +276,20 @@ end
     assert_eq!(buckets.len(), 1, "{grouped}");
     assert_eq!(buckets[0]["key"], json!({ "status": 200, "error": null }));
     assert_eq!(buckets[0]["count"], 3);
+    let snake = rpc_call(
+        &client,
+        daemon_addr.port(),
+        token,
+        "results.summary",
+        json!({ "job_id": job_id, "status_code": 200, "group_by": ["status", "error"], "order": "asc" }),
+    )
+    .await;
+    assert_eq!(snake["result"], grouped["result"]);
     // A condition that isn't known must not be left out in silence.
     for (method, params) in [
         ("results.summary", json!({ "jobId": job_id, "groupBy": ["color"] })),
         ("results.summary", json!({ "groupBy": ["status"] })),
+        ("results.summary", json!({ "jobId": job_id, "groupBy": ["status"], "order": "up" })),
         ("results.query", json!({ "jobId": job_id, "status": 200 })),
     ] {
         let wrong = rpc_call(&client, daemon_addr.port(), token, method, params).await;

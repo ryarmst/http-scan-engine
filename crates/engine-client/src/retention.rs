@@ -2,7 +2,7 @@
 //! body, up to the decompression limit. It is cut only in the record that goes to the sink.
 
 use bytes::Bytes;
-use engine_core::{ExchangeRecord, RawWireRetention, RequestOptions, RetentionPolicy, WireRequest};
+use engine_core::{cut_point, ExchangeRecord, RawWireRetention, RequestOptions, RetentionPolicy, WireRequest};
 
 /// What to keep of one exchange: the job's policy, and what its request asks for itself.
 #[derive(Clone, Copy, Debug)]
@@ -62,7 +62,7 @@ fn cut(body: &mut Bytes, max: usize) -> bool {
     if body.len() <= max {
         return false;
     }
-    *body = Bytes::copy_from_slice(&body[..max]);
+    *body = Bytes::copy_from_slice(&body[..cut_point(body, max)]);
     true
 }
 

@@ -1198,6 +1198,7 @@ pub struct ProgramJobConfig {
     pub rate: RatePolicy,
     pub safety: SafetyPolicy,
     pub session_slots: Vec<engine_core::SessionSlotSpec>,
+    pub retention: RetentionPolicy,
 }
 
 impl ProgramJobConfig {
@@ -1208,6 +1209,7 @@ impl ProgramJobConfig {
             rate: RatePolicy::default(),
             safety: SafetyPolicy::safe_default(),
             session_slots: Vec::new(),
+            retention: RetentionPolicy::default(),
         }
     }
 
@@ -1228,6 +1230,11 @@ impl ProgramJobConfig {
 
     pub fn with_session_slots(mut self, slots: Vec<engine_core::SessionSlotSpec>) -> Self {
         self.session_slots = slots;
+        self
+    }
+
+    pub fn with_retention(mut self, retention: RetentionPolicy) -> Self {
+        self.retention = retention;
         self
     }
 }
@@ -1275,7 +1282,7 @@ pub async fn spawn_scan_program(
         triggers: Vec::new(),
         default_derived: Vec::new(),
         safety_policy: config.safety,
-        retention: RetentionPolicy::default(),
+        retention: config.retention,
         state: Mutex::new((JobState::Running, None)),
         pause_notify: Notify::new(),
         cancelled: AtomicBool::new(false),

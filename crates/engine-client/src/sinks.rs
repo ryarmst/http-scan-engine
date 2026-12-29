@@ -534,6 +534,25 @@ impl GroupField {
     }
 }
 
+/// Which buckets come first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BucketOrder {
+    /// The smallest, which is where a fuzzing job's anomalies are.
+    Asc,
+    #[default]
+    Desc,
+}
+
+impl BucketOrder {
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Asc => "ASC",
+            Self::Desc => "DESC",
+        }
+    }
+}
+
 /// Exchanges that have the same value in every field grouped by.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -551,7 +570,7 @@ pub struct ExchangeSummary {
     pub total: u64,
     pub by_status: BTreeMap<String, u64>,
     pub unique_bodies: u64,
-    /// One for each combination of the fields grouped by, the largest first.
+    /// One for each combination of the fields grouped by, in the order asked for.
     pub buckets: Vec<SummaryBucket>,
 }
 
@@ -904,6 +923,7 @@ impl SqliteSink {
         &self,
         filter: &ExchangeQueryFilter,
         group_by: &[GroupField],
+        order: BucketOrder,
     ) -> Result<ExchangeSummary, EngineError> {
         self.flush_sync()?;
         let conn = self.conn.lock().unwrap();
@@ -940,7 +960,8 @@ impl SqliteSink {
             // With MIN, SQLite takes exchange_id from the row that has the lowest sequence.
             let sql = format!(
                 "SELECT COUNT(*), MIN(sequence), exchange_id, {columns} FROM exchanges{conditions}
-                 GROUP BY {columns} ORDER BY COUNT(*) DESC, MIN(sequence){}",
+                 GROUP BY {columns} ORDER BY COUNT(*) {}, MIN(sequence){}",
+                order.sql(),
                 paging(filter)
             );
             let mut stmt = conn.prepare(&sql).map_err(failed)?;

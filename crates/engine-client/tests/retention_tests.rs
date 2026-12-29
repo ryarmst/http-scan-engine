@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use engine_client::{
-    exchange_to_wasms_har, ExchangeQueryFilter, ExchangeSink, GroupField, HttpEngine,
-    HttpEngineBuilder, SqliteSink,
+    exchange_to_wasms_har, BucketOrder, ExchangeQueryFilter, ExchangeSink, GroupField, HttpEngine,
+    HttpEngineBuilder, MemorySink, ProgramJobConfig, ScanContext, ScanProgram, SqliteSink,
 };
 use engine_core::{
     Attribution, Criterion, CriterionKind, ExchangeId, ExchangeRecord, JobId, JobState, RatePolicy,
@@ -264,7 +264,7 @@ async fn a_summary_groups_by_any_combination_and_paging_stays_fast_at_100_000_ro
     let of_job = ExchangeQueryFilter { job_id: Some(job.prefixed()), ..Default::default() };
 
     let started = Instant::now();
-    let sum = sqlite.summarize(&of_job, &[GroupField::TestCaseId, GroupField::Status, GroupField::StructureHash]).unwrap();
+    let sum = sqlite.summarize(&of_job, &[GroupField::TestCaseId, GroupField::Status, GroupField::StructureHash], BucketOrder::Desc).unwrap();
     let grouped = started.elapsed();
     assert_eq!((sum.total, sum.unique_bodies, sum.by_status["404"]), (100_000, 100_000, 99_999));
     let counts: Vec<_> = sum.buckets.iter().map(|b| (b.count, b.first_sequence)).collect();
@@ -272,6 +272,11 @@ async fn a_summary_groups_by_any_combination_and_paging_stays_fast_at_100_000_ro
     assert_eq!(sum.buckets[2].key[&GroupField::Status], 500);
     let example = sqlite.get_exchange(&sum.buckets[2].first_exchange_id).unwrap().unwrap();
     assert_eq!(example.sequence, 70_001);
+
+    // The rarest first, so that a limit doesn't hide them.
+    let rarest = ExchangeQueryFilter { limit: Some(1), ..of_job.clone() };
+    let sum = sqlite.summarize(&rarest, &[GroupField::Status], BucketOrder::Asc).unwrap();
+    assert_eq!((sum.buckets.len(), sum.buckets[0].count, sum.buckets[0].first_sequence), (1, 1, 70_001));
 
     let page = |filter: ExchangeQueryFilter| {
         let started = Instant::now();
@@ -289,4 +294,39 @@ async fn a_summary_groups_by_any_combination_and_paging_stays_fast_at_100_000_ro
     println!("grouped {grouped:?}, page by cursor {by_cursor:?}, by offset {by_offset:?}, by structure {filtered:?}");
     // Generous, for slow machines. They take a few milliseconds.
     assert!(by_cursor < Duration::from_millis(500), "{by_cursor:?}");
+}
+
+#[test]
+fn a_cut_never_splits_a_character_and_leaves_other_bytes_alone() {
+    for (text, max, end) in [("aé€😀", 1, 1), ("aé€😀", 2, 1), ("aé€😀", 3, 3), ("aé€😀", 5, 3), ("aé€😀", 9, 6), ("aé€😀", 99, 10)] {
+        assert_eq!(engine_core::cut_point(text.as_bytes(), max), end, "{max}");
+        assert!(std::str::from_utf8(&text.as_bytes()[..end]).is_ok());
+    }
+    // Not a character: a lead byte without the bytes it needs.
+    assert_eq!(engine_core::cut_point(&[0xE2, 0x82, 0xFF, 0xFF], 2), 2);
+    assert_eq!(engine_core::cut_point(&[0xFF; 10], 7), 7);
+    assert_eq!(engine_core::cut_point("é".as_bytes(), 0), 0);
+}
+
+struct Sends(RequestPlan);
+
+#[async_trait::async_trait]
+impl ScanProgram for Sends {
+    async fn run(&self, ctx: ScanContext) -> Result<(), engine_core::EngineError> {
+        let rec = ctx.send(self.0.clone()).await?;
+        assert_eq!(body_len(&rec), long_json("other").len(), "a program sees the whole body");
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_program_follows_its_retention_policy() {
+    let target = spawn_target().await;
+    let sink = Arc::new(MemorySink::new());
+    let mut config = ProgramJobConfig::new("program").with_safety(SafetyPolicy::disabled());
+    config.retention.max_response_body_bytes = 10;
+    let engine = HttpEngineBuilder::new().build().unwrap();
+    let handle = engine.start_program(config, Arc::new(Sends(plan(&target, "/other"))), sink.clone()).await.unwrap();
+    handle.wait().await.unwrap();
+    assert_eq!(sink.records_snapshot().iter().map(|r| body_len(r)).collect::<Vec<_>>(), [10]);
 }
