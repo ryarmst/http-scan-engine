@@ -5,6 +5,7 @@
 pub mod batch;
 mod cookies;
 pub mod engine;
+pub mod expand;
 pub mod flow;
 pub mod hooks;
 pub mod job_runner;
@@ -28,8 +29,8 @@ pub use rate::{
 pub use safety::{HealthDecision, HealthMonitor};
 pub use session::{header_placement, parse_set_cookie_pair, SessionSlotManager, SlotObserveOutcome};
 pub use sinks::{
-    canonical_json_string, exchange_to_wasms_har, BucketOrder, ChannelSink, ExchangeQueryFilter, ExchangeSink,
+    canonical_json_string, exchange_to_wasms_har, BucketOrder, ChannelSink, Deleted, ExchangeQueryFilter, ExchangeSink,
     ExchangeSummary, ExchangeSummaryRow, FanoutSink, GroupField, HarSink, JsonlSink, MemorySink,
-    RedactionNote, SqliteSink, SummaryBucket, TruncationNote,
+    Purged, RedactionNote, SqliteSink, SummaryBucket, TruncationNote,
     WasmsHarExchange, WasmsRedactionRules,
 };

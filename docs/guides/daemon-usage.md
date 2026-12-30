@@ -9,6 +9,7 @@
 | `HTTP_ENGINE_BIND` | `127.0.0.1:7742` | Listen socket address (loopback recommended). |
 | `HTTP_ENGINE_TOKEN` | Random ULID printed at startup | Shared bearer token required on `/rpc` and `/ws`. |
 | `HTTP_ENGINE_DB` | In-memory SQLite | Path to persistent WAL-mode SQLite file. |
+| `HTTP_ENGINE_MAX_JOB_REQUESTS` | `10000000` | `jobs.create` refuses a job with more requests. They are counted before any is built. |
 | `HTTP_ENGINE_WORKER_THREADS` | CPU core count | Explicit Tokio OS worker thread count. |
 | `HTTP_ENGINE_MAX_IDLE_PER_HOST` | `64` | Max pooled idle HTTP/1.1 keep-alive connections per host key. |
 | `HTTP_ENGINE_MAX_H2_STREAMS` | `100` | Max concurrent streams per shared HTTP/2 connection. |
@@ -40,8 +41,9 @@ cargo run -p engine-server
 
 ### Scan Jobs & Live Control
 - `jobs.create` (`{ spec }`) — Starts a `ScanJobSpec` (`Requests`, `Templated`, `MultiTemplated`, `Batched`, `Flow`, or Luau `Script`) and returns `{ jobId }`.
-- `jobs.list` / `jobs.get` (`{ jobId }`) — Lists active/completed jobs and live `JobSnapshot`s (progress, health, paused slots).
+- `jobs.list` / `jobs.get` (`{ jobId }`) — Lists jobs and live `JobSnapshot`s (progress, health, paused slots). A job that was cut off by a restart is `interrupted`.
 - `jobs.pause` / `jobs.resume` / `jobs.cancel` (`{ jobId }`) — Live job lifecycle control.
+- `jobs.delete` (`{ jobId, keepExchangeIds? }`) / `storage.purge` — Delete a job that has ended, and give the space back. See [Restarts and deletion](../control-plane-api.md#restarts-and-deletion).
 - `jobs.updateRate` (`{ jobId, rate }`) — Hot-updates RPS and concurrency without restarting the job.
 - `jobs.updateSessionSlot` (`{ jobId, update }`) — Injects refreshed credentials into a paused `SessionSlot` and resumes held requests.
 
@@ -55,7 +57,7 @@ cargo run -p engine-server
 - `ws.close` (`{ wsId, code?, reason? }`) — Cleanly closes the WebSocket session.
 
 ### Results & Evidence Export
-- `results.query` (`{ filter }`) — Paginated, indexed metric queries against `SqliteSink` (filter by `job_id`, `status_code`, `interaction_id`, `state_id`, `is_baseline`, `has_trigger_hits`, `has_error`, `error_kind`, `test_case_id`, `parameter_name`, `structure_hash`). Each row names its `test_case_id`, `payload_set_id` and `payload_index`. Rows with the same `structure_hash` have JSON or HTML bodies that differ only in their values, and rows with the same `header_names_hash` have the same headers. An unknown job is an error. Requests that failed or were blocked have rows too, with an `error_kind` such as `timeout`, `connection_closed` or `scope_blocked`. `resent` marks requests that were [sent twice](../safety-and-metrics.md#reused-connections).
+- `results.query` (`{ filter }`) — Paginated, indexed metric queries against `SqliteSink` (filter by `job_id`, `status_code`, `interaction_id`, `state_id`, `is_baseline`, `has_trigger_hits`, `has_error`, `error_kind`, `test_case_id`, `parameter_name`, `structure_hash`). Each row names its `test_case_id`, `payload_set_id` and `payload_index`. `payload_hash` identifies the payload itself, also in another job. Rows with the same `structure_hash` have JSON or HTML bodies that differ only in their values, and rows with the same `header_names_hash` have the same headers. An unknown job is an error. Requests that failed or were blocked have rows too, with an `error_kind` such as `timeout`, `connection_closed` or `scope_blocked`. `resent` marks requests that were [sent twice](../safety-and-metrics.md#reused-connections).
 - `results.getExchange` (`{ exchangeId }`) — Fetches the full stored `ExchangeRecord` JSON.
 - `results.exportHar` (`{ jobId, redaction? }`) — Exports WASMS-canonical HAR 1.2 JSON exchanges with optional cookie/header redaction.
 

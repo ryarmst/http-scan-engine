@@ -820,3 +820,5 @@ let sink = FanoutSink::new(vec![
 let handle = engine.start_job(spec, Arc::new(sink)).await?;
 let summary = handle.wait().await?;
 ```
+
+Requests are built one at a time, so the memory that a job needs doesn't depend on how many it has. `start_job` counts them and tries every payload first, and refuses a job with more than `HttpEngineBuilder::with_max_job_requests` allows.

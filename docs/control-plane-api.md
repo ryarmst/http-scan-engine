@@ -36,16 +36,26 @@ All requests follow standard JSON-RPC 2.0 (`{ "jsonrpc": "2.0", "id": 1, "method
 
 | Method | Parameters | Returns | Notes |
 | :--- | :--- | :--- | :--- |
-| `jobs.expand` | `{ spec: ScanJobSpec }` | `{ requests: RequestPlan[], skipped_targets }` | Builds the requests of a `requests`, `templated` or `multi_templated` job without sending anything, so that a client can check them first. They are in the order in which the job sends them, and `attribution` has the test and the payload. |
-| `jobs.create` | `{ spec: ScanJobSpec, sink?: SinkConfig }` | `{ jobId, status }` | Compiles and starts (or creates in `paused` state) a scan job—supporting `requests`, `templated`, `batched`, declarative `flow` (`FlowSpec`), or embedded `script` (`ScriptSpec`). Refuses templates whose payloads can't be inserted. For `multi_templated`, the error names each such target; `execution.skip_invalid_targets` runs the others and lists the skipped ones in `JobSnapshot.skipped_targets`, unless no target is left. |
-| `jobs.list` | `{ status?: JobState[] }` | `{ jobs: JobSnapshot[] }` | Lists active and completed jobs with progress and health counters. |
+| `jobs.expand` | `{ spec: ScanJobSpec }` | `{ requests: RequestPlan[], skipped_targets }` | Builds the requests of a `requests`, `templated` or `multi_templated` job without sending anything, so that a client can check them first. They are in the order in which the job sends them, and `attribution` has the test and the payload. At most 100,000 requests, because they are all in memory at once. |
+| `jobs.create` | `{ spec: ScanJobSpec, sink?: SinkConfig }` | `{ jobId, status }` | Compiles and starts (or creates in `paused` state) a scan job—supporting `requests`, `templated`, `batched`, declarative `flow` (`FlowSpec`), or embedded `script` (`ScriptSpec`). Refuses templates whose payloads can't be inserted. For `multi_templated`, the error names each such target; `execution.skip_invalid_targets` runs the others and lists the skipped ones in `JobSnapshot.skipped_targets`, unless no target is left. Also refuses a job with more than `HTTP_ENGINE_MAX_JOB_REQUESTS` requests. |
+| `jobs.list` | `{ status?: JobState[] }` | `{ jobs: JobSnapshot[] }` | Every job with progress and health counters, the oldest first. Jobs from before a restart of the daemon are included, see [below](#restarts-and-deletion). |
 | `jobs.get` | `{ jobId }` | `JobSnapshot` | Detailed state, effective rate, baseline vs. current latency percentiles, pause reason. `completed`, `failed` and `blocked` count each attempted request once, and each has a stored record. A job that stops because of an error is `failed`, and `error` says why. |
 | `jobs.pause` | `{ jobId, reason? }` | `{ ok: true, status }` | Immediately halts new request dispatch while letting in-flight requests drain cleanly. |
 | `jobs.resume` | `{ jobId }` | `{ ok: true, status }` | Resumes a user-paused or safety-paused job (resets or relaxes circuit breaker window if requested). |
 | `jobs.updateRate` | `{ jobId, rate: RatePolicy }` | `{ ok: true, effectiveRate }` | Hot-updates RPS cap and concurrency without restarting the job. |
 | `jobs.updateSessionSlot` | `{ jobId, slotId, update: SessionSlotUpdate, autoResumeSlot?: bool }` | `{ ok: true, reQueuedCount }` | Updates a specific named `SessionSlot`'s placements and cookies (`cookies` replaces all cookies of the slot; after Orchestrator runs a WASMS login Workflow), releasing only that slot's held/re-queued requests. |
-| `jobs.getSessionSlot` | `{ jobId, slotId }` | `{ placements, vars, cookies, paused }` | What a slot holds now, so that a borrowed session can go back with its current cookies. It also works after the job has ended, until the daemon stops. The answer contains credentials. |
+| `jobs.getSessionSlot` | `{ jobId, slotId }` | `{ placements, vars, cookies, paused }` | What a slot holds now, so that a borrowed session can go back with its current cookies. It also works for the last 100 jobs that have ended, until the daemon stops. The answer contains credentials. |
 | `jobs.cancel` | `{ jobId }` | `{ ok: true, summary }` | Gracefully terminates the job and flushes all sinks. |
+| `jobs.delete` | `{ jobId, keepExchangeIds?: ExchangeId[] }` | `{ deleted, kept, purged: bool, bytes }` | Deletes a job that has ended, with its results except those in `keepExchangeIds`. Refuses a job that still runs, and an ID that isn't a result of the job. |
+| `storage.purge` | `{}` | `{ purged: bool, bytes }` | Removes deleted data from the files if `jobs.delete` couldn't. |
+
+#### Restarts and deletion
+
+These need a database file (`HTTP_ENGINE_DB`).
+
+A job that was running when the daemon stopped has the state `interrupted` after the next start. It doesn't go on by itself. Its counts come from the stored results, so a request that was sent just before the daemon stopped may be missing. Don't repeat requests that change something without checking this first. Payload sets from `payloads.put` are lost, and a job that refers to one is refused until it was uploaded again.
+
+`purged` says whether deleted data is really gone from the database file and its `-wal`. It is `false` while another process reads the old state of the database. Call `storage.purge` later in that case. The daemon also does so at each start. `bytes` is the size of the database file afterwards. Results that were kept stay readable through `results.*` with the job's ID, although `jobs.get` no longer knows the job. Another `jobs.delete` removes them.
 
 ### 2.3 Interactive Managed Sessions (External Programmatic Driver)
 

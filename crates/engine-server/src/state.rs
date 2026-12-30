@@ -1,13 +1,16 @@
 //! Shared daemon state: engine, SQLite store, active jobs, interactive managed sessions,
 //! and real-time WebSocket broadcast bus.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use engine_client::expand::DEFAULT_MAX_JOB_REQUESTS;
 use engine_client::{
+    Deleted, Purged,
     DefaultHttpEngine, ExchangeQueryFilter, ExchangeSink, FanoutSink, HttpEngine, HttpEngineBuilder, JobHandle,
     ProgramJobConfig, SqliteSink,
 };
@@ -24,6 +27,9 @@ use serde_json::json;
 use tokio::sync::{broadcast, Mutex};
 use ulid::Ulid;
 
+/// Jobs that have ended stay in memory for their session slots. The others are known from the database.
+const ENDED_JOBS_IN_MEMORY: usize = 100;
+
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub auth_token: String,
@@ -32,6 +38,8 @@ pub struct ServerConfig {
     pub max_idle_per_host: usize,
     pub max_streams_per_h2_conn: usize,
     pub max_streams_per_h3_conn: usize,
+    /// `jobs.create` refuses a job with more requests.
+    pub max_job_requests: u64,
 }
 
 impl Default for ServerConfig {
@@ -46,8 +54,24 @@ impl Default for ServerConfig {
             max_idle_per_host: 64,
             max_streams_per_h2_conn: 100,
             max_streams_per_h3_conn: 100,
+            max_job_requests: DEFAULT_MAX_JOB_REQUESTS,
         }
     }
+}
+
+/// The state of a job. That it has ended is stored before anyone is told, because a client may stop the daemon then.
+async fn status_of(sqlite: &SqliteSink, stored: &Mutex<HashSet<JobId>>, job: &JobHandle) -> Result<JobSnapshot, EngineError> {
+    // Held until the state is stored, so that an older one never replaces a newer one.
+    let mut stored = stored.lock().await;
+    let is_last = job.is_done();
+    let now = job.status().await;
+    if now.state.has_ended() && !stored.contains(&job.id()) {
+        sqlite.save_snapshot(&now)?;
+        if is_last {
+            stored.insert(job.id());
+        }
+    }
+    Ok(now)
 }
 
 /// Real-time message broadcast to subscribed WebSocket clients.
@@ -153,6 +177,13 @@ impl ExchangeSink for BusSink {
     }
 }
 
+/// Runs work on the database that can take a while, without holding up requests.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, EngineError> + Send + 'static) -> Result<T, EngineError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|e| Err(EngineError::Batch(format!("storage task panicked: {e}"))))
+}
+
 /// Interactive managed session driven externally by a Python/TS Orchestrator or agent.
 pub struct ManagedSession {
     pub session_id: String,
@@ -173,7 +204,8 @@ pub struct ServerState {
     pub luau: LuauRuntime,
     pub bus_tx: broadcast::Sender<BusMessage>,
     pub jobs: Mutex<HashMap<String, Arc<JobHandle>>>,
-    pub completed_snapshots: Mutex<HashMap<String, JobSnapshot>>,
+    /// Jobs whose last state is stored.
+    stored: Arc<Mutex<HashSet<JobId>>>,
     pub sessions: Mutex<HashMap<String, Arc<ManagedSession>>>,
     pub ws_sessions: Mutex<HashMap<String, SharedWsSession>>,
 }
@@ -184,11 +216,15 @@ impl ServerState {
             .with_max_idle_per_host(config.max_idle_per_host)
             .with_max_streams_per_h2_conn(config.max_streams_per_h2_conn)
             .with_max_streams_per_h3_conn(config.max_streams_per_h3_conn)
+            .with_max_job_requests(config.max_job_requests)
             .build()?;
         let sqlite = match &config.sqlite_path {
             Some(path) => Arc::new(SqliteSink::open(path)?),
             None => Arc::new(SqliteSink::open_in_memory()?),
         };
+        sqlite.mark_interrupted()?;
+        // Finishes a deletion that the last daemon had no time for. `storage.purge` shows whether it worked.
+        let _ = sqlite.purge();
         let (bus_tx, _) = broadcast::channel(1024);
 
         Ok(Arc::new(Self {
@@ -198,7 +234,7 @@ impl ServerState {
             luau: LuauRuntime::new(),
             bus_tx,
             jobs: Mutex::new(HashMap::new()),
-            completed_snapshots: Mutex::new(HashMap::new()),
+            stored: Arc::default(),
             sessions: Mutex::new(HashMap::new()),
             ws_sessions: Mutex::new(HashMap::new()),
         }))
@@ -275,17 +311,34 @@ impl ServerState {
             _ => self.engine.start_job(spec, fanout).await?,
         };
         // Saved once the job has started, so that a refused job leaves no checkpoint behind.
-        let _ = self
+        let handle = Arc::new(handle);
+        let snap = handle.status().await;
+        let saved = self
             .sqlite
-            .save_checkpoint(job_id, &name, "running", 0, &spec_json);
+            .save_checkpoint(job_id, &name, "running", 0, &spec_json)
+            .and_then(|()| self.sqlite.save_snapshot(&snap));
+        if let Err(e) = saved {
+            // After a restart nobody would know about this job, so it must not go on.
+            handle.cancel().await?;
+            return Err(e);
+        }
+        let (sqlite, stored, job) = (self.sqlite.clone(), self.stored.clone(), handle.clone());
+        tokio::spawn(async move {
+            job.ended().await;
+            let _ = status_of(&sqlite, &stored, &job).await;
+        });
 
         let canonical_id = handle.id().prefixed();
         debug_assert_eq!(canonical_id, job_id_str);
-        let snap = handle.status().await;
-        self.jobs
-            .lock()
-            .await
-            .insert(canonical_id.clone(), Arc::new(handle));
+        let mut jobs = self.jobs.lock().await;
+        jobs.insert(canonical_id.clone(), handle);
+        let mut stored = self.stored.lock().await;
+        let mut ended: Vec<JobId> = jobs.values().map(|h| h.id()).filter(|id| stored.contains(id)).collect();
+        ended.sort_unstable();
+        for id in ended.iter().rev().skip(ENDED_JOBS_IN_MEMORY) {
+            jobs.remove(&id.prefixed());
+            stored.remove(id);
+        }
         Ok((canonical_id, snap))
     }
 
@@ -315,13 +368,62 @@ impl ServerState {
         }
     }
 
-    pub async fn list_jobs(&self) -> Vec<JobSnapshot> {
-        let handles: Vec<Arc<JobHandle>> = self.jobs.lock().await.values().cloned().collect();
-        let mut out = Vec::with_capacity(handles.len());
-        for h in handles {
-            out.push(h.status().await);
+    async fn status(&self, job: &JobHandle) -> Result<JobSnapshot, EngineError> {
+        status_of(&self.sqlite, &self.stored, job).await
+    }
+
+    /// A job of this daemon, or the last state of one from before a restart.
+    pub async fn job_status(&self, job_id: &str) -> Result<Option<JobSnapshot>, EngineError> {
+        if let Some(h) = self.get_job(job_id).await {
+            return Ok(Some(self.status(&h).await?));
         }
-        out
+        let Ok(id) = job_id.parse::<JobId>() else { return Ok(None) };
+        Ok(self.sqlite.stored_snapshots(Some(&id.prefixed()))?.pop())
+    }
+
+    /// Every job, the oldest first, with those from before a restart.
+    pub async fn list_jobs(&self) -> Result<Vec<JobSnapshot>, EngineError> {
+        let handles: Vec<Arc<JobHandle>> = self.jobs.lock().await.values().cloned().collect();
+        let mut out: BTreeMap<String, JobSnapshot> = self
+            .sqlite
+            .stored_snapshots(None)?
+            .into_iter()
+            .map(|s| (s.job_id.prefixed(), s))
+            .collect();
+        for h in handles {
+            out.insert(h.id().prefixed(), self.status(&h).await?);
+        }
+        Ok(out.into_values().collect())
+    }
+
+    /// Deletes a job that has ended, with its results except those in `keep`.
+    pub async fn delete_job(&self, job_id: &str, keep: Vec<String>) -> Result<(Deleted, Purged), EngineError> {
+        let id = self.stored_job_id(job_id).await?;
+        let open = self.sessions.lock().await.values().any(|s| s.job_id.prefixed() == id);
+        let running = match self.get_job(&id).await {
+            // Its state shows a moment before the last work is done, and a cancelled job still waits for responses.
+            Some(h) if h.status().await.state.has_ended() => tokio::time::timeout(Duration::from_secs(1), h.ended()).await.is_err(),
+            Some(h) => !h.is_done(),
+            None => false,
+        };
+        if open || running {
+            return Err(EngineError::InvalidTarget(format!("{id} hasn't ended, so it can't be deleted")));
+        }
+        let (sqlite, stored) = (self.sqlite.clone(), id.clone());
+        let done = blocking(move || {
+            let deleted = sqlite.delete_job(&stored, &keep)?;
+            Ok((deleted, sqlite.purge()?))
+        })
+        .await?;
+        if let Some(h) = self.jobs.lock().await.remove(&id) {
+            self.stored.lock().await.remove(&h.id());
+        }
+        Ok(done)
+    }
+
+    pub async fn purge(&self) -> Result<Purged, EngineError> {
+        let sqlite = self.sqlite.clone();
+        blocking(move || sqlite.purge()).await
     }
 
     pub async fn pause_job(&self, job_id: &str, reason: Option<String>) -> Result<JobSnapshot, EngineError> {
@@ -333,7 +435,7 @@ impl ServerState {
             reason.unwrap_or_else(|| "paused via control plane".into()),
         ))
         .await?;
-        Ok(h.status().await)
+        self.status(&h).await
     }
 
     pub async fn resume_job(&self, job_id: &str) -> Result<JobSnapshot, EngineError> {
@@ -342,7 +444,7 @@ impl ServerState {
             .await
             .ok_or_else(|| EngineError::InvalidTarget(format!("job not found: {job_id}")))?;
         h.resume().await?;
-        Ok(h.status().await)
+        self.status(&h).await
     }
 
     pub async fn update_job_rate(&self, job_id: &str, rate: RatePolicy) -> Result<(), EngineError> {
@@ -382,7 +484,7 @@ impl ServerState {
             .await
             .ok_or_else(|| EngineError::InvalidTarget(format!("job not found: {job_id}")))?;
         h.cancel().await?;
-        Ok(h.status().await)
+        self.status(&h).await
     }
 
     // --- Interactive Managed Sessions ---
