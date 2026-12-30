@@ -231,9 +231,10 @@ impl DefaultHttpEngine {
         }
     }
 
-    /// Builds the requests of a job without sending them.
+    /// Builds the requests of a job without sending them. They are all in memory at once, so a job may have at most
+    /// [`MAX_EXPANDED_REQUESTS`](crate::expand::MAX_EXPANDED_REQUESTS) here.
     pub async fn expand_job(&self, spec: &ScanJobSpec) -> Result<ExpandedJob, EngineError> {
-        expand_job(spec, &self.inner.payload_store, self.inner.max_job_requests).await
+        expand_job(spec, &self.inner.payload_store, self.inner.max_job_requests.min(crate::expand::MAX_EXPANDED_REQUESTS)).await
     }
 
     pub(crate) fn max_job_requests(&self) -> u64 {

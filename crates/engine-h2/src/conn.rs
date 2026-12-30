@@ -792,7 +792,10 @@ impl H2Connection {
                     stage: "read",
                     detail: "HTTP/2 frame read timed out".into(),
                 })?
-                .map_err(|e| EngineError::Transport(format!("HTTP/2 read failed: {e}")))?;
+                .map_err(|e| {
+                    self.closed = true;
+                    EngineError::ConnectionClosed(format!("HTTP/2 read failed: {e}"))
+                })?;
             if n == 0 {
                 self.closed = true;
                 return Err(EngineError::ConnectionClosed(

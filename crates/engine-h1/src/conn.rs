@@ -514,7 +514,8 @@ impl H1Connection {
                 stage: "read",
                 detail: "HTTP/1.x response read timed out".into(),
             })?
-            .map_err(|e| EngineError::Transport(format!("response read failed: {e}")))?;
+            // Such as a reset. The server has the request by now.
+            .map_err(|e| EngineError::ConnectionClosed(format!("response read failed: {e}")))?;
         if n == 0 {
             self.closed = true;
         } else {

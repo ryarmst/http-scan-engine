@@ -121,7 +121,6 @@ async fn a_killed_daemon_knows_afterwards_which_jobs_had_ended() {
     daemon.until(&cut, |j| j["completed"] == 2).await;
     assert_eq!(daemon.rows(&cut).await, 2);
     let set = daemon.rpc("payloads.put", json!({ "items": ["a"] })).await["sha256"].clone();
-    // The end of the first job is stored right after it shows, and the calls since then took longer.
     daemon.kill();
 
     let daemon = Daemon::start(&dir.join("engine.sqlite")).await;
@@ -176,6 +175,49 @@ async fn only_a_job_that_has_ended_can_be_deleted() {
 
     let session = daemon.rpc("sessions.open", json!({ "name": "s" })).await;
     assert!(daemon.try_rpc("jobs.delete", json!({ "jobId": session["jobId"] })).await.unwrap_err().contains("hasn't ended"));
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_job_that_was_seen_to_end_is_never_interrupted() {
+    let dir = std::env::temp_dir().join(format!("engine-end-{}", JobId::new().prefixed()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = spawn_target().await;
+    for _ in 0..8 {
+        let mut daemon = Daemon::start(&dir.join("engine.sqlite")).await;
+        assert!(daemon.rpc("jobs.list", json!({})).await["jobs"].as_array().unwrap().iter().all(|j| j["state"] == "completed"));
+        let job = daemon.job("short", &["/1"], target).await;
+        while daemon.rpc("jobs.get", json!({ "jobId": job })).await["state"] != "completed" {}
+        daemon.kill();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_daemon_keeps_only_the_latest_ended_jobs_in_memory() {
+    let dir = std::env::temp_dir().join(format!("engine-many-{}", JobId::new().prefixed()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = spawn_target().await;
+    let daemon = Daemon::start(&dir.join("engine.sqlite")).await;
+    let hanging = daemon.job("hanging", &["/hang"], target).await;
+    let mut jobs = Vec::new();
+    for _ in 0..102 {
+        let job = daemon.job("short", &["/1"], target).await;
+        daemon.until(&job, |j| j["state"] == "completed").await;
+        jobs.push(job);
+    }
+    // The error for a job in memory is about the slot.
+    let mut errors = Vec::new();
+    for job in [&jobs[0], &jobs[101], &hanging] {
+        errors.push(daemon.try_rpc("jobs.getSessionSlot", json!({ "jobId": job, "slotId": "s" })).await.unwrap_err());
+    }
+    assert_eq!(errors.iter().map(|e| e.contains("job not found")).collect::<Vec<_>>(), [true, false, false], "{errors:?}");
+    // Everything else about the older ones is still known.
+    assert_eq!(daemon.rpc("jobs.list", json!({})).await["jobs"].as_array().unwrap().len(), 103);
+    let first = daemon.rpc("jobs.get", json!({ "jobId": jobs[0] })).await;
+    assert_eq!((&first["state"], &first["completed"]), (&json!("completed"), &json!(1)));
+    assert_eq!(daemon.rpc("jobs.delete", json!({ "jobId": jobs[0] })).await["deleted"], 1);
     drop(daemon);
     let _ = std::fs::remove_dir_all(dir);
 }

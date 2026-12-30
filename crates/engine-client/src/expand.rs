@@ -17,6 +17,8 @@ use crate::session::{dress, dress_and_change};
 
 /// The most requests that a job may have, unless the engine was built with another limit.
 pub const DEFAULT_MAX_JOB_REQUESTS: u64 = 10_000_000;
+/// How many requests can be built without sending them.
+pub const MAX_EXPANDED_REQUESTS: u64 = 100_000;
 
 /// The payloads of a set, by position. A range isn't written out.
 #[derive(Clone, Debug)]
@@ -159,9 +161,11 @@ impl Filled {
         let points = out.points.len() as u64;
         out.filled = match t.attack_mode {
             CombinatorMode::Sniper => first.checked_mul(points),
+            // Without a place for a payload, these would send the same request again and again.
+            _ if out.pairs() == 0 => Some(0),
             CombinatorMode::BatteringRam => Some(first),
-            CombinatorMode::Pitchfork => Some(out.sets.iter().map(|(_, s)| s.len()).min().unwrap_or(0)),
-            CombinatorMode::ClusterBomb if out.pairs() == 0 => Some(0),
+            // A set without a point doesn't count.
+            CombinatorMode::Pitchfork => out.sets[..out.pairs()].iter().map(|(_, s)| s.len()).min(),
             // An empty set first, because the others can already be too many together.
             CombinatorMode::ClusterBomb if out.sets[..out.pairs()].iter().any(|(_, s)| s.is_empty()) => Some(0),
             CombinatorMode::ClusterBomb => out.sets[..out.pairs()].iter().try_fold(1u64, |n, (_, s)| n.checked_mul(s.len())),

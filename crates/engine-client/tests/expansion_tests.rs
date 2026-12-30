@@ -77,7 +77,10 @@ async fn each_mode_gives_its_requests_in_order() {
     for mode in [CombinatorMode::Sniper, CombinatorMode::BatteringRam, CombinatorMode::Pitchfork, CombinatorMode::ClusterBomb] {
         assert!(expand(&one(&["a", "b"], &["none", "w"], mode)).await.is_empty(), "{mode:?}");
         assert!(expand(&one(&["a"], &[], mode)).await.is_empty(), "{mode:?}");
+        assert!(expand(&one(&[], &["w"], mode)).await.is_empty(), "{mode:?}");
     }
+    // A set that no parameter uses changes nothing.
+    assert_eq!(expand(&one(&["a"], &["n", "none"], CombinatorMode::Pitchfork)).await, ["a=7&b=2 a n0", "a=8&b=2 a n1"]);
 }
 
 #[tokio::test]
@@ -100,7 +103,9 @@ async fn ranges_have_a_step_and_can_be_empty() {
 async fn refusal(spec: &ScanJobSpec, limit: u64) -> String {
     let engine = HttpEngineBuilder::new().with_max_job_requests(limit).build().unwrap();
     let started = engine.start_job(spec.clone(), Arc::new(MemorySink::new())).await.err().expect("refused").to_string();
-    assert_eq!(engine.expand_job(spec).await.unwrap_err().to_string(), started);
+    // The same, except that building all of them at once has a lower limit.
+    let expected = started.replace(&format!("at most {limit} "), &format!("at most {} ", limit.min(100_000)));
+    assert_eq!(engine.expand_job(spec).await.unwrap_err().to_string(), expected);
     started
 }
 
@@ -155,4 +160,12 @@ async fn a_payload_can_be_recognized_in_another_job() {
     }
     assert_eq!(hashes[0][0], hashes[1][1]);
     assert_ne!(hashes[0][1], hashes[1][0]);
+}
+
+#[tokio::test]
+async fn only_so_many_requests_are_built_without_sending_them() {
+    let engine = HttpEngineBuilder::new().build().unwrap();
+    let spec = |n| job(vec![("n", range(1, n, 1))], vec![target("/?a=1", &["a"], &["n"], CombinatorMode::Sniper)], None);
+    assert_eq!(engine.expand_job(&spec(100_000)).await.unwrap().requests.len(), 100_000);
+    assert!(engine.expand_job(&spec(100_001)).await.unwrap_err().to_string().contains("at most 100000"));
 }

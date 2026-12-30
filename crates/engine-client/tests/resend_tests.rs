@@ -436,3 +436,23 @@ async fn http2_resends_only_what_the_server_did_not_process() {
         assert_eq!(count(&log, &format!("{method} {path}")), times, "{method} {path}");
     }
 }
+
+/// A server that crashes often resets the connection. It has the request by then, unlike after a refused connection.
+#[tokio::test]
+async fn a_reset_after_the_request_is_not_a_failure_to_connect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        sock.read_exact(&mut [0u8; 10]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Closing with unread data resets it.
+    });
+    let engine = HttpEngineBuilder::new().build().unwrap();
+    let send = || engine.send(RequestPlan::new(Target::http("127.0.0.1", port), WireRequest::post("/").with_body(vec![b'x'; 5000])));
+    let reset = send().await.unwrap_err();
+    server.await.unwrap();
+    assert_eq!(reset.kind(), "connection_closed", "{reset}");
+    assert!(reset.to_string().contains("reset"), "{reset}");
+    assert_eq!(send().await.unwrap_err().kind(), "transport");
+}
