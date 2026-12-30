@@ -589,6 +589,8 @@ pub struct ExchangeSummaryRow {
     pub payload_set_id: Option<String>,
     /// Position of the payload in its set.
     pub payload_index: Option<u64>,
+    /// Identifies the payload itself, also in another job with another set.
+    pub payload_hash: Option<String>,
     pub is_baseline: bool,
     pub status_code: Option<u16>,
     pub protocol: String,
@@ -625,7 +627,7 @@ INSERT OR REPLACE INTO exchanges (
     status_code, protocol, ttfb_us, total_us,
     response_header_bytes, response_body_bytes, response_line_count, response_word_count,
     body_sha256, body_simhash, header_names_hash, structure_hash,
-    anomaly_count, trigger_hits_json, error_kind, record_json, resent, body_truncated
+    anomaly_count, trigger_hits_json, error_kind, record_json, resent, body_truncated, payload_hash
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5,
     ?6, ?7, ?8, ?9,
@@ -633,7 +635,7 @@ INSERT OR REPLACE INTO exchanges (
     ?14, ?15, ?16, ?17,
     ?18, ?19, ?20, ?21,
     ?22, ?23, ?24, ?25,
-    ?26, ?27, ?28, ?29, ?30, ?31
+    ?26, ?27, ?28, ?29, ?30, ?31, ?32
 )
 "#;
 
@@ -743,7 +745,8 @@ impl SqliteSink {
                 error_kind TEXT,
                 record_json TEXT NOT NULL,
                 resent INTEGER NOT NULL DEFAULT 0,
-                body_truncated INTEGER NOT NULL DEFAULT 0
+                body_truncated INTEGER NOT NULL DEFAULT 0,
+                payload_hash TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_exchanges_job_seq ON exchanges(job_id, sequence);
@@ -771,17 +774,18 @@ impl SqliteSink {
         conn.execute("UPDATE job_checkpoints SET spec_json = '{}' WHERE instr(spec_json, '\"workload\"') > 0", [])
             .map_err(|e| EngineError::Transport(format!("SQLite cleanup failed: {e}")))?;
         // Databases from before these columns existed.
-        for column in ["resent", "body_truncated"] {
-            if conn.prepare(&format!("SELECT {column} FROM exchanges")).is_err() {
-                conn.execute_batch(&format!("ALTER TABLE exchanges ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"))
+        for (table, column, kind) in [
+            ("exchanges", "resent", "INTEGER NOT NULL DEFAULT 0"),
+            ("exchanges", "body_truncated", "INTEGER NOT NULL DEFAULT 0"),
+            ("exchanges", "payload_hash", "TEXT"),
+            ("job_checkpoints", "snapshot_json", "TEXT"),
+        ] {
+            if conn.prepare(&format!("SELECT {column} FROM {table}")).is_err() {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))
                     .map_err(|e| EngineError::Transport(format!("SQLite schema update failed: {e}")))?;
             }
         }
 
-        if conn.prepare("SELECT snapshot_json FROM job_checkpoints").is_err() {
-            conn.execute_batch("ALTER TABLE job_checkpoints ADD COLUMN snapshot_json TEXT")
-                .map_err(|e| EngineError::Transport(format!("SQLite schema update failed: {e}")))?;
-        }
         // An older database can give back space only after it was rewritten once. If that fails, such as for lack of
         // disk space, everything else still works, and the next start tries again.
         let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap_or(0);
@@ -1076,7 +1080,7 @@ impl SqliteSink {
                     response_body_bytes, response_line_count, response_word_count,
                     body_sha256, body_simhash, anomaly_count, trigger_hits_json, error_kind,
                     resent, test_case_id, payload_set_id, payload_index, header_names_hash,
-                    structure_hash, body_truncated
+                    structure_hash, body_truncated, payload_hash
              FROM exchanges",
         );
         let (conditions, vals) = filter.conditions();
@@ -1117,6 +1121,7 @@ impl SqliteSink {
                     header_names_hash: r.get(24)?,
                     structure_hash: r.get(25)?,
                     body_truncated: r.get(26)?,
+                    payload_hash: r.get(27)?,
                 })
             })
             .map_err(|e| EngineError::Transport(format!("SQLite query map failed: {e}")))?;
@@ -1306,6 +1311,7 @@ fn commit_sqlite_batch(
                 record_json,
                 record.resent,
                 record.metrics.body_truncated,
+                record.attribution.payload_hash.as_deref(),
             ])
             .map_err(|e| format!("SQLite batch insert failed: {e}"))?;
         }

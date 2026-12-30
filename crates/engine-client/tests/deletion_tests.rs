@@ -145,7 +145,7 @@ async fn a_database_from_before_can_give_space_back_and_keeps_its_results() {
     let mode = |c: &Connection| c.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0)).unwrap();
     {
         let old = Connection::open(files.db()).unwrap();
-        old.execute_batch("ALTER TABLE job_checkpoints DROP COLUMN snapshot_json; PRAGMA auto_vacuum = NONE; VACUUM;").unwrap();
+        old.execute_batch("ALTER TABLE job_checkpoints DROP COLUMN snapshot_json; ALTER TABLE exchanges DROP COLUMN payload_hash; PRAGMA auto_vacuum = NONE; VACUUM;").unwrap();
         assert_eq!(mode(&old), 0);
     }
     let sink = SqliteSink::open(files.db()).unwrap();

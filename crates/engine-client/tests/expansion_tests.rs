@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use engine_client::{HttpEngine, HttpEngineBuilder, MemorySink};
+use engine_client::{HttpEngine, HttpEngineBuilder, MemorySink, SqliteSink};
 use engine_core::{
     BaselinePolicy, CombinatorMode, InsertionPoint, LocatorStep, PayloadSource, RatePolicy, RequestPlan, SafetyPolicy,
     ScanJobSpec, Target, TemplateTarget, WireRequest, WorkloadSpec, SCAN_IR_VERSION,
@@ -140,4 +140,19 @@ async fn the_total_is_known_from_the_start() {
     assert_eq!(handle.status().await.total, Some(50_000 + 3 + 49));
     handle.cancel().await.unwrap();
     assert!(handle.ended().await.state.has_ended() && handle.is_done());
+}
+
+#[tokio::test]
+async fn a_payload_can_be_recognized_in_another_job() {
+    let engine = HttpEngineBuilder::new().build().unwrap();
+    let mut hashes = Vec::new();
+    for list in [["x", "y"], ["z", "x"]] {
+        let sink = Arc::new(SqliteSink::open_in_memory().unwrap());
+        let spec = job(vec![("w", words(&list))], vec![target("/?a=1", &["a"], &["w"], CombinatorMode::Sniper)], None);
+        engine.start_job(spec, sink.clone()).await.unwrap().ended().await;
+        let rows = sink.query_summaries(&Default::default()).unwrap();
+        hashes.push([0, 1].map(|i| rows.iter().find(|r| r.payload_index == Some(i)).unwrap().payload_hash.clone().unwrap()));
+    }
+    assert_eq!(hashes[0][0], hashes[1][1]);
+    assert_ne!(hashes[0][1], hashes[1][0]);
 }
