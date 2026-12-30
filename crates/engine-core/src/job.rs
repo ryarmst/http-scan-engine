@@ -866,6 +866,8 @@ pub enum JobState {
     Aborted,
     /// The job stopped because of an error. `JobSnapshot::error` says which.
     Failed,
+    /// The daemon stopped before the job ended. What was sent last may have no stored result.
+    Interrupted,
 }
 
 impl JobState {

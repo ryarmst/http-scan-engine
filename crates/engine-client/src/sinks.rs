@@ -12,8 +12,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
-use engine_core::{EngineError, EngineEvent, ExchangeId, ExchangeRecord, JobId, RawHeader};
-use rusqlite::{params, Connection};
+use engine_core::{
+    EngineError, EngineEvent, ExchangeId, ExchangeRecord, HealthSnapshot, JobId, JobSnapshot, JobState, RawHeader,
+};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use sha2::{Digest, Sha256};
@@ -641,6 +643,35 @@ INSERT OR REPLACE INTO exchanges (
 pub struct SqliteSink {
     conn: Arc<StdMutex<Connection>>,
     tx: std::sync::mpsc::SyncSender<DbWriteCmd>,
+    /// One deletion at a time. Others can use the connection between its steps.
+    deleting: StdMutex<()>,
+}
+
+/// What `delete_job` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deleted {
+    pub deleted: u64,
+    /// Results that the caller wanted to keep. They can still be read, and deleted later.
+    pub kept: u64,
+}
+
+/// What `purge` left behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Purged {
+    /// Deleted data is gone from the database and its `-wal`. If not, something still reads the old state, and
+    /// `purge` has to be called again.
+    pub purged: bool,
+    /// The size of the database.
+    pub bytes: u64,
+}
+
+/// As it is written in JSON, such as `running`.
+fn state_name(state: JobState) -> String {
+    json!(state).as_str().unwrap_or_default().to_string()
+}
+
+fn sqlite(what: &'static str) -> impl Fn(rusqlite::Error) -> EngineError {
+    move |e| EngineError::Transport(format!("SQLite {what} failed: {e}"))
 }
 
 impl SqliteSink {
@@ -673,6 +704,8 @@ impl SqliteSink {
     fn init(conn: Connection) -> Result<Self, EngineError> {
         conn.execute_batch(
             r#"
+            -- Has to come first: it only works in a database that is still empty.
+            PRAGMA auto_vacuum = INCREMENTAL;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA temp_store = MEMORY;
@@ -728,7 +761,8 @@ impl SqliteSink {
                 state TEXT NOT NULL,
                 completed_seq INTEGER NOT NULL,
                 spec_json TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                snapshot_json TEXT
             );
             "#,
         )
@@ -742,6 +776,17 @@ impl SqliteSink {
                 conn.execute_batch(&format!("ALTER TABLE exchanges ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"))
                     .map_err(|e| EngineError::Transport(format!("SQLite schema update failed: {e}")))?;
             }
+        }
+
+        if conn.prepare("SELECT snapshot_json FROM job_checkpoints").is_err() {
+            conn.execute_batch("ALTER TABLE job_checkpoints ADD COLUMN snapshot_json TEXT")
+                .map_err(|e| EngineError::Transport(format!("SQLite schema update failed: {e}")))?;
+        }
+        // An older database can give back space only after it was rewritten once. If that fails, such as for lack of
+        // disk space, everything else still works, and the next start tries again.
+        let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap_or(0);
+        if auto_vacuum != 2 {
+            let _ = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
         }
 
         let shared_conn = Arc::new(StdMutex::new(conn));
@@ -790,6 +835,7 @@ impl SqliteSink {
         Ok(Self {
             conn: shared_conn,
             tx,
+            deleting: StdMutex::new(()),
         })
     }
 
@@ -870,6 +916,152 @@ impl SqliteSink {
             return Ok(Some((state, seq as u64, spec)));
         }
         Ok(None)
+    }
+
+    /// Stores the current state of a job that has a checkpoint. Nothing happens if it was deleted meanwhile.
+    pub fn save_snapshot(&self, snapshot: &JobSnapshot) -> Result<(), EngineError> {
+        let json = serde_json::to_string(snapshot).map_err(|e| EngineError::Serialization(e.to_string()))?;
+        let attempted = snapshot.completed + snapshot.failed + snapshot.blocked;
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE job_checkpoints SET state = ?2, completed_seq = ?3, snapshot_json = ?4, updated_at = ?5 WHERE job_id = ?1",
+                params![snapshot.job_id.prefixed(), state_name(snapshot.state), attempted as i64, json, chrono::Utc::now().to_rfc3339()],
+            )
+            .map_err(sqlite("checkpoint update"))?;
+        Ok(())
+    }
+
+    /// The last stored state of one job, or of every job, the oldest first.
+    pub fn stored_snapshots(&self, job_id: Option<&str>) -> Result<Vec<JobSnapshot>, EngineError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT snapshot_json FROM job_checkpoints WHERE snapshot_json IS NOT NULL AND (?1 IS NULL OR job_id = ?1) ORDER BY job_id")
+            .map_err(sqlite("checkpoint query"))?;
+        let rows = stmt.query_map(params![job_id], |r| r.get::<_, String>(0)).map_err(sqlite("checkpoint query"))?;
+        rows.map(|json| {
+            serde_json::from_str(&json.map_err(sqlite("checkpoint query"))?).map_err(|e| EngineError::Serialization(e.to_string()))
+        })
+        .collect()
+    }
+
+    /// Marks every job as interrupted that hasn't ended, and counts its stored results. For the start of a daemon, when
+    /// none of them can be running.
+    pub fn mark_interrupted(&self) -> Result<(), EngineError> {
+        let unfinished: Vec<(String, String, Option<String>)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT job_id, name, snapshot_json FROM job_checkpoints WHERE state IN ('pending', 'running', 'paused')")
+                .map_err(sqlite("checkpoint query"))?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(sqlite("checkpoint query"))?;
+            rows.collect::<Result<_, _>>().map_err(sqlite("checkpoint query"))?
+        };
+        for (job_id, name, json) in unfinished {
+            let known: Option<JobSnapshot> = json.and_then(|j| serde_json::from_str(&j).ok());
+            let (completed, blocked, all, trigger_hits) = self
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COALESCE(SUM(error_kind IS NULL), 0), COALESCE(SUM(error_kind IN ('scope_blocked', 'safety_class_exceeded')), 0),
+                            COUNT(*), COALESCE(SUM(json_array_length(trigger_hits_json)), 0)
+                     FROM exchanges WHERE job_id = ?1",
+                    params![job_id],
+                    |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64, r.get::<_, i64>(3)? as u64)),
+                )
+                .map_err(sqlite("result count"))?;
+            self.save_snapshot(&JobSnapshot {
+                job_id: job_id.parse()?,
+                name,
+                state: JobState::Interrupted,
+                pause_reason: None,
+                error: Some("the engine stopped before the job ended".into()),
+                completed,
+                total: known.as_ref().and_then(|k| k.total),
+                failed: all - completed - blocked,
+                blocked,
+                skipped_targets: known.map(|k| k.skipped_targets).unwrap_or_default(),
+                trigger_hits,
+                paused_slots: Vec::new(),
+                health: HealthSnapshot::default(),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the results of a job except those in `keep`, and its checkpoint. The caller makes sure that the job has
+    /// ended. If this is interrupted, the job is still known, and deleting it again does the rest. The data is gone from
+    /// the files only after `purge`.
+    pub fn delete_job(&self, job_id: &str, keep: &[String]) -> Result<Deleted, EngineError> {
+        let _one = self.deleting.lock().unwrap();
+        self.flush_sync()?;
+        let failed = sqlite("deletion");
+        let kept = {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction().map_err(&failed)?;
+            tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS kept (id TEXT PRIMARY KEY); DELETE FROM temp.kept;").map_err(&failed)?;
+            for id in keep {
+                tx.execute("INSERT OR IGNORE INTO temp.kept VALUES (?1)", params![id]).map_err(&failed)?;
+            }
+            // A wrong ID would otherwise delete the very result that it was meant to save.
+            let unknown: Option<String> = tx
+                .query_row("SELECT id FROM temp.kept WHERE id NOT IN (SELECT exchange_id FROM exchanges WHERE job_id = ?1) LIMIT 1", params![job_id], |r| r.get(0))
+                .optional()
+                .map_err(&failed)?;
+            if let Some(id) = unknown {
+                return Err(EngineError::InvalidTarget(format!("{id} is not a result of {job_id}, so nothing was deleted")));
+            }
+            let kept: i64 = tx.query_row("SELECT COUNT(*) FROM temp.kept", [], |r| r.get(0)).map_err(&failed)?;
+            tx.commit().map_err(&failed)?;
+            kept as u64
+        };
+        let mut deleted = 0;
+        loop {
+            // In small steps, so that running jobs can store their results in between.
+            let n = self
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "DELETE FROM exchanges WHERE rowid IN (SELECT rowid FROM exchanges WHERE job_id = ?1 AND exchange_id NOT IN (SELECT id FROM temp.kept) LIMIT 200)",
+                    params![job_id],
+                )
+                .map_err(&failed)?;
+            deleted += n as u64;
+            if n == 0 {
+                break;
+            }
+        }
+        self.conn.lock().unwrap().execute("DELETE FROM job_checkpoints WHERE job_id = ?1", params![job_id]).map_err(&failed)?;
+        Ok(Deleted { deleted, kept })
+    }
+
+    /// Gives the space of deleted data back, and empties the `-wal`, which can still hold that data.
+    pub fn purge(&self) -> Result<Purged, EngineError> {
+        let _one = self.deleting.lock().unwrap();
+        let failed = sqlite("purge");
+        let number = |conn: &Connection, pragma: &str| conn.query_row(pragma, [], |r| r.get::<_, i64>(0));
+        let mut free = i64::MAX;
+        loop {
+            let conn = self.conn.lock().unwrap();
+            let now = number(&conn, "PRAGMA freelist_count").map_err(&failed)?;
+            if now == 0 || now >= free {
+                break;
+            }
+            free = now;
+            // Frees one page for each row that is read.
+            let mut stmt = conn.prepare("PRAGMA incremental_vacuum(1000)").map_err(&failed)?;
+            let mut rows = stmt.query([]).map_err(&failed)?;
+            while rows.next().map_err(&failed)?.is_some() {}
+        }
+        let conn = self.conn.lock().unwrap();
+        // Waiting longer for a reader would hold up the results of running jobs.
+        conn.busy_timeout(std::time::Duration::from_millis(250)).map_err(&failed)?;
+        let busy = number(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(&failed)?;
+        let bytes = number(&conn, "PRAGMA page_count").map_err(&failed)? * number(&conn, "PRAGMA page_size").map_err(&failed)?;
+        Ok(Purged { purged: busy.map_err(&failed)? == 0, bytes: bytes as u64 })
     }
 
     pub fn query_summaries(

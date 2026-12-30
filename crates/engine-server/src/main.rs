@@ -53,6 +53,10 @@ fn main() {
             cfg.max_streams_per_h3_conn = n.max(1);
         }
 
+        if let Ok(max) = std::env::var("HTTP_ENGINE_MAX_JOB_REQUESTS") {
+            cfg.max_job_requests = max.parse().expect("invalid HTTP_ENGINE_MAX_JOB_REQUESTS");
+        }
+
         let token_display = cfg.auth_token.clone();
         let (app, _state) = build_app(cfg).expect("failed to initialize engine-server");
 

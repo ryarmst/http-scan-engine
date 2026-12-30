@@ -18,6 +18,7 @@ use engine_ws::{WsConnectOptions, WsSession};
 use url::Url;
 
 use crate::batch::{DefaultRequestBatch, RequestBatch};
+use crate::expand::DEFAULT_MAX_JOB_REQUESTS;
 use crate::hooks::{EngineHook, RequestContext, WireDirection};
 use crate::job_runner::{
     expand_job, spawn_scan_job, spawn_scan_program, ExpandedJob, JobHandle, ProgramJobConfig, ScanProgram,
@@ -81,6 +82,7 @@ pub struct HttpEngineBuilder {
     max_streams_per_h2_conn: usize,
     max_streams_per_h3_conn: usize,
     idle_ttl: Duration,
+    max_job_requests: u64,
     hooks: Vec<Arc<dyn EngineHook>>,
 }
 
@@ -99,6 +101,7 @@ impl HttpEngineBuilder {
             max_streams_per_h2_conn: 100,
             max_streams_per_h3_conn: 100,
             idle_ttl: Duration::from_secs(60),
+            max_job_requests: DEFAULT_MAX_JOB_REQUESTS,
             hooks: Vec::new(),
         }
     }
@@ -139,6 +142,12 @@ impl HttpEngineBuilder {
         self
     }
 
+    /// Refuses jobs with more requests than this, such as a cluster bomb over several long lists.
+    pub fn with_max_job_requests(mut self, max: u64) -> Self {
+        self.max_job_requests = max;
+        self
+    }
+
     pub fn with_hook(mut self, hook: Arc<dyn EngineHook>) -> Self {
         self.hooks.push(hook);
         self
@@ -156,6 +165,7 @@ impl HttpEngineBuilder {
                 ),
                 rate_budgets: RateBudgetManager::new(),
                 payload_store: PayloadStore::new(),
+                max_job_requests: self.max_job_requests,
                 hooks: self.hooks,
                 seq: AtomicU64::new(0),
             }),
@@ -170,6 +180,7 @@ struct EngineInner {
     pool: ConnectionPool,
     rate_budgets: RateBudgetManager,
     payload_store: PayloadStore,
+    max_job_requests: u64,
     hooks: Vec<Arc<dyn EngineHook>>,
     seq: AtomicU64,
 }
@@ -222,7 +233,11 @@ impl DefaultHttpEngine {
 
     /// Builds the requests of a job without sending them.
     pub async fn expand_job(&self, spec: &ScanJobSpec) -> Result<ExpandedJob, EngineError> {
-        expand_job(spec, &self.inner.payload_store).await
+        expand_job(spec, &self.inner.payload_store, self.inner.max_job_requests).await
+    }
+
+    pub(crate) fn max_job_requests(&self) -> u64 {
+        self.inner.max_job_requests
     }
 
     /// Configure engine-wide keyed rate budgets shared across all concurrent jobs.

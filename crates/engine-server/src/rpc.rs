@@ -211,7 +211,7 @@ async fn dispatch_rpc(
         }
 
         "jobs.list" => {
-            let jobs = state.list_jobs().await;
+            let jobs = state.list_jobs().await.map_err(engine_err)?;
             Ok(json!({ "jobs": jobs }))
         }
 
@@ -222,12 +222,30 @@ async fn dispatch_rpc(
                 job_id: String,
             }
             let p: P = serde_json::from_value(params).map_err(bad_params)?;
-            let h = state
-                .get_job(&p.job_id)
+            let snap = state
+                .job_status(&p.job_id)
                 .await
+                .map_err(engine_err)?
                 .ok_or_else(|| (-32004, format!("job not found: {}", p.job_id)))?;
-            let snap = h.status().await;
             serde_json::to_value(snap).map_err(ser_err)
+        }
+
+        "jobs.delete" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct P {
+                job_id: String,
+                #[serde(default)]
+                keep_exchange_ids: Vec<String>,
+            }
+            let p: P = serde_json::from_value(params).map_err(bad_params)?;
+            let (done, left) = state.delete_job(&p.job_id, p.keep_exchange_ids).await.map_err(engine_err)?;
+            Ok(json!({ "deleted": done.deleted, "kept": done.kept, "purged": left.purged, "bytes": left.bytes }))
+        }
+
+        "storage.purge" => {
+            let left = state.purge().await.map_err(engine_err)?;
+            serde_json::to_value(left).map_err(ser_err)
         }
 
         "jobs.pause" => {

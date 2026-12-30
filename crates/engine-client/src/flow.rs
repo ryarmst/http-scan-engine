@@ -18,6 +18,7 @@ use regex::Regex;
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 
+use crate::expand::PayloadList;
 use crate::job_runner::ScanContext;
 use crate::pinned::PinnedConnection;
 use crate::session::parse_set_cookie_pair;
@@ -633,7 +634,7 @@ async fn store_scoped_var(
 pub async fn execute_flow_spec(
     ctx: &ScanContext,
     spec: &FlowSpec,
-    payload_sets: &BTreeMap<String, Vec<String>>,
+    payload_sets: &BTreeMap<String, PayloadList>,
 ) -> Result<(), EngineError> {
     if let Some(base_pol) = &spec.baseline {
         for b in 0..base_pol.initial_samples {
@@ -662,10 +663,10 @@ pub async fn execute_flow_spec(
                     iter_spec.payload_set_ref
                 ))
             })?;
-        for (i, payload) in payloads.iter().enumerate() {
+        for i in 0..payloads.len() {
             ctx.checkpoint().await?;
             let mut pvars = BTreeMap::new();
-            pvars.insert(iter_spec.var_name.clone(), payload.clone());
+            pvars.insert(iter_spec.var_name.clone(), payloads.get(i));
             let run_id = format!("iter-{i}");
             let _ = execute_flow_steps(
                 ctx,

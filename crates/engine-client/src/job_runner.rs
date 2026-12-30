@@ -6,24 +6,23 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bytes::Bytes;
 use chrono::Utc;
 use engine_core::{
     apply_derived_fields, evaluate_all_criteria, validate_criterion, AppliedPayload, BatchResult,
-    CombinatorMode, ConnectOptions, EngineError, EngineEvent, EvalContext, ExchangeId,
-    ExchangeRecord, ExecutionPolicy, InsertionPoint, JobId, JobSnapshot, JobState, JobSummary, MaterializeContext, PauseReason,
-    PayloadSource, RatePolicy, RequestOptions, RequestPlan, RetentionPolicy, SafetyPolicy,
-    ScanJobSpec, ScopeGuardrail, SessionSlotSpec, SessionSlotState, SessionSlotUpdate,
-    SkippedTarget, SyncStrategy, Target, TemplateTarget, TriggerAction,
-    TriggerHit, TriggerRule, WireRequest, WorkloadSpec,
+    ConnectOptions, EngineError, EngineEvent, EvalContext, ExchangeId,
+    ExchangeRecord, ExecutionPolicy, JobId, JobSnapshot, JobState, JobSummary, MaterializeContext, PauseReason,
+    RatePolicy, RequestOptions, RequestPlan, RetentionPolicy, SafetyPolicy,
+    ScanJobSpec, ScopeGuardrail, SessionSlotState, SessionSlotUpdate,
+    SkippedTarget, SyncStrategy, Target, TriggerAction,
+    TriggerHit, TriggerRule, WorkloadSpec,
 };
-use sha2::{Digest, Sha256};
-use serde::Serialize;
-use tokio::sync::{broadcast, Mutex, Notify};
+use tokio::sync::{broadcast, watch, Mutex, Notify};
 use tokio::task::JoinSet;
 
 use crate::batch::{failed_exchange, RequestBatch};
 use crate::engine::DefaultHttpEngine;
+use crate::expand::{applied, insert, resolve_payload_sets, Expansion, Payloads};
+pub use crate::expand::ExpandedJob;
 use crate::flow::{execute_flow_spec, execute_flow_steps};
 use crate::pinned::PinnedConnection;
 use crate::rate::{
@@ -31,7 +30,7 @@ use crate::rate::{
 };
 use crate::retention::Keep;
 use crate::safety::{HealthDecision, HealthMonitor};
-use crate::session::{check_origins, dress, dress_and_change, SessionSlotManager, SlotObserveOutcome};
+use crate::session::{check_origins, SessionSlotManager, SlotObserveOutcome};
 use crate::sinks::ExchangeSink;
 use crate::HttpEngine;
 
@@ -72,6 +71,8 @@ struct JobControlInner {
     error: Mutex<Option<String>>,
     trigger_hits: AtomicU64,
     sequence: AtomicU64,
+    /// Set once nothing more is sent or stored. A cancelled job has its state earlier.
+    done: watch::Sender<bool>,
 
     job_vars: Mutex<BTreeMap<String, String>>,
     named_gates: Mutex<HashMap<String, Vec<RequestPlan>>>,
@@ -174,9 +175,11 @@ impl JobControlInner {
                 }),
             )
             .await;
+            self.done.send_replace(true);
             return Err(e);
         }
         self.set_final_state(final_state, None).await;
+        self.done.send_replace(true);
         Ok(JobSummary {
             job_id: self.job_id,
             name: self.name.clone(),
@@ -967,6 +970,18 @@ impl JobHandle {
         Ok(())
     }
 
+    /// Whether the job has ended and nothing more of it is sent or stored.
+    pub fn is_done(&self) -> bool {
+        *self.inner.done.borrow()
+    }
+
+    /// Waits for the end of the job without taking the handle, and gives its last snapshot.
+    pub async fn ended(&self) -> JobSnapshot {
+        // Fails only if the sender is gone, and `self` holds it.
+        let _ = self.inner.done.subscribe().wait_for(|done| *done).await;
+        self.status().await
+    }
+
     pub async fn wait(self) -> Result<JobSummary, EngineError> {
         self.join
             .await
@@ -1004,167 +1019,14 @@ fn validate_job_spec(spec: &ScanJobSpec) -> Result<(), EngineError> {
     Ok(())
 }
 
-async fn resolve_payload_sets(
-    spec: &ScanJobSpec,
-    store: &PayloadStore,
-) -> Result<BTreeMap<String, Vec<String>>, EngineError> {
-    let mut out = BTreeMap::new();
-    for (name, src) in &spec.payload_sets {
-        let items = match src {
-            PayloadSource::Inline { items, .. } => items.clone(),
-            PayloadSource::ContentAddressed { sha256 } => {
-                let arc = store.get(sha256).await.ok_or_else(|| {
-                    EngineError::InvalidTarget(format!(
-                        "content-addressed payload set '{sha256}' not found in PayloadStore"
-                    ))
-                })?;
-                (*arc).clone()
-            }
-            PayloadSource::IntRange { start, end, step } => {
-                let s = (*step).max(1);
-                let mut v = Vec::new();
-                let mut cur = *start;
-                while cur <= *end {
-                    v.push(cur.to_string());
-                    cur = cur.saturating_add(s);
-                }
-                v
-            }
-        };
-        out.insert(name.clone(), items);
-    }
-    Ok(out)
-}
-
-/// The requests of a job as they are sent, except for derived fields and for what changes in the
-/// session slots while the job runs.
-#[derive(Clone, Debug, Serialize)]
-pub struct ExpandedJob {
-    /// In the order in which the job sends them. `attribution.payload_index` has the payload.
-    pub requests: Vec<RequestPlan>,
-    pub skipped_targets: Vec<SkippedTarget>,
-}
-
 /// Builds the requests of a job without sending them, so that a client can check them first.
-pub(crate) async fn expand_job(spec: &ScanJobSpec, payload_store: &PayloadStore) -> Result<ExpandedJob, EngineError> {
+pub(crate) async fn expand_job(spec: &ScanJobSpec, payload_store: &PayloadStore, limit: u64) -> Result<ExpandedJob, EngineError> {
     validate_job_spec(spec)?;
     let payloads = resolve_payload_sets(spec, payload_store).await?;
-    let (plans, skipped_targets) = expand_workload(spec, &payloads)?;
-    let plans = plans.ok_or_else(|| {
+    let expansion = Expansion::new(Arc::new(spec.clone()), payloads, limit).await?.ok_or_else(|| {
         EngineError::InvalidTarget("only requests and templates are known before the job runs".into())
     })?;
-    let requests = plans
-        .into_iter()
-        .map(|(mut plan, payloads)| {
-            plan.request = with_payloads(&plan, &payloads, slot_of(&plan, &spec.session_slots))?;
-            Ok(plan)
-        })
-        .collect::<Result<_, EngineError>>()?;
-    Ok(ExpandedJob { requests, skipped_targets })
-}
-
-/// Payloads with their places. They go into a request after its session, which would replace them.
-type Payloads = Vec<(Arc<InsertionPoint>, Bytes)>;
-type BuiltPlans = Vec<(RequestPlan, Payloads)>;
-
-fn applied(payloads: &Payloads) -> Vec<AppliedPayload> {
-    let one = |(point, payload): &(Arc<InsertionPoint>, Bytes)| AppliedPayload {
-        insertion_point_id: point.id.clone(),
-        payload: payload.clone(),
-    };
-    payloads.iter().map(one).collect()
-}
-
-fn insert(mut request: WireRequest, payloads: &Payloads) -> Result<WireRequest, EngineError> {
-    for (point, payload) in payloads {
-        request = request.apply_insertions(&[(point, payload)])?;
-    }
-    Ok(request)
-}
-
-fn slot_of<'a>(plan: &RequestPlan, slots: &'a [SessionSlotSpec]) -> Option<&'a SessionSlotSpec> {
-    let id = plan.options.session_slot.as_ref()?;
-    slots.iter().find(|s| s.slot_id == *id)
-}
-
-/// The request as it is sent while the slot has its first values.
-fn with_payloads(
-    plan: &RequestPlan,
-    payloads: &Payloads,
-    slot: Option<&SessionSlotSpec>,
-) -> Result<WireRequest, EngineError> {
-    let Some(slot) = slot else {
-        return insert(plan.request.clone(), payloads);
-    };
-    let own = |r| dress(&slot.placements, &slot.cookies, &plan.target, r);
-    let request = dress_and_change(&slot.placements, &slot.cookies, &plan.target, plan.request.clone(), |r| insert(r, payloads))?;
-    if !slot.suspect_expired.is_empty() && slot.verify_session.is_none() && !payloads.is_empty() && own(request.clone())? != request {
-        return Err(EngineError::Insertion(format!(
-            "the payload changes a value of the session slot '{}', which needs verify_session to tell a refused payload from an expired session",
-            slot.slot_id
-        )));
-    }
-    Ok(request)
-}
-
-/// `None` for a workload whose requests depend on responses.
-fn expand_workload(
-    spec: &ScanJobSpec,
-    resolved_payloads: &BTreeMap<String, Vec<String>>,
-) -> Result<(Option<BuiltPlans>, Vec<SkippedTarget>), EngineError> {
-    let mut skipped_targets = Vec::new();
-    let plans = match &spec.workload {
-        WorkloadSpec::Requests { items } => {
-            Some(items.iter().cloned().map(|p| (p, Vec::new())).collect())
-        }
-        WorkloadSpec::Templated {
-            base,
-            insertion_points,
-            payload_set_refs,
-            attack_mode,
-            baseline,
-        } => {
-            let target = TemplateTarget {
-                base: base.clone(),
-                insertion_points: insertion_points.clone(),
-                payload_set_refs: payload_set_refs.clone(),
-                attack_mode: *attack_mode,
-            };
-            Some(expand_target(&target, resolved_payloads, baseline.as_ref(), slot_of(&target.base, &spec.session_slots))?)
-        }
-        WorkloadSpec::MultiTemplated { targets, baseline } => {
-            let mut plans = Vec::new();
-            for (index, target) in targets.iter().enumerate() {
-                match expand_target(target, resolved_payloads, baseline.as_ref(), slot_of(&target.base, &spec.session_slots)) {
-                    Ok(more) => plans.extend(more),
-                    Err(e) => skipped_targets.push(SkippedTarget {
-                        index,
-                        interaction_id: target.base.attribution.interaction_id.clone(),
-                        error: e.to_string(),
-                    }),
-                }
-            }
-            let none_left = skipped_targets.len() == targets.len();
-            if !skipped_targets.is_empty() && (none_left || !spec.execution.skip_invalid_targets) {
-                let list: Vec<String> = skipped_targets
-                    .iter()
-                    .map(|t| match &t.interaction_id {
-                        Some(id) => format!("target {} ({id}): {}", t.index, t.error),
-                        None => format!("target {}: {}", t.index, t.error),
-                    })
-                    .collect();
-                return Err(EngineError::Insertion(format!(
-                    "{} of {} targets can't be built: {}",
-                    list.len(),
-                    targets.len(),
-                    list.join("; ")
-                )));
-            }
-            Some(plans)
-        }
-        _ => None,
-    };
-    Ok((plans, skipped_targets))
+    expansion.written_out()
 }
 
 /// Spawn a declarative `ScanJobSpec` asynchronously and return its `JobHandle`.
@@ -1186,8 +1048,9 @@ pub async fn spawn_scan_job(
     // Also holds for what a job sends without asking here first, such as redirects and session checks.
     let engine = engine.within(guardrail.clone()).with_defaults(&spec.execution);
 
-    // Built before the job starts, so that a template which can't be filled is refused here.
-    let (mut plans, skipped_targets) = expand_workload(&spec, &resolved_payloads)?;
+    // Checked before the job starts, so that a template which can't be filled is refused here.
+    let spec = Arc::new(spec);
+    let mut expansion = Expansion::new(spec.clone(), resolved_payloads.clone(), engine.max_job_requests()).await?;
 
     let job_id = spec.job_id.unwrap_or_default();
     let (events_tx, _) = broadcast::channel(512);
@@ -1226,13 +1089,14 @@ pub async fn spawn_scan_job(
         cancelled: AtomicBool::new(false),
         aborted: AtomicBool::new(false),
         completed: AtomicU64::new(0),
-        total: plans.as_ref().map(|p: &Vec<_>| p.len() as u64),
+        total: expansion.as_ref().map(|e| e.total),
         failed: AtomicU64::new(0),
         blocked: AtomicU64::new(0),
-        skipped_targets,
+        skipped_targets: expansion.as_mut().map(|e| std::mem::take(&mut e.skipped_targets)).unwrap_or_default(),
         error: Mutex::new(None),
         trigger_hits: AtomicU64::new(0),
         sequence: AtomicU64::new(0),
+        done: watch::Sender::new(false),
         job_vars: Mutex::new(BTreeMap::new()),
         named_gates: Mutex::new(HashMap::new()),
     });
@@ -1251,7 +1115,8 @@ pub async fn spawn_scan_job(
                 WorkloadSpec::Requests { .. }
                 | WorkloadSpec::Templated { .. }
                 | WorkloadSpec::MultiTemplated { .. } => {
-                    run_concurrent_plans(&ctx, plans.take().unwrap_or_default()).await
+                    let expansion = expansion.expect("these requests are known");
+                    run_concurrent_plans(&ctx, expansion.requests()).await
                 }
                 WorkloadSpec::Batched {
                     strategy,
@@ -1433,6 +1298,7 @@ pub async fn spawn_scan_program(
         error: Mutex::new(None),
         trigger_hits: AtomicU64::new(0),
         sequence: AtomicU64::new(0),
+        done: watch::Sender::new(false),
         job_vars: Mutex::new(BTreeMap::new()),
         named_gates: Mutex::new(HashMap::new()),
     });
@@ -1454,7 +1320,7 @@ pub async fn spawn_scan_program(
 
 async fn run_concurrent_plans(
     ctx: &ScanContext,
-    plans: BuiltPlans,
+    plans: impl Iterator<Item = (RequestPlan, Payloads)> + Send,
 ) -> Result<(), EngineError> {
     let mut join_set = JoinSet::new();
 
@@ -1475,146 +1341,4 @@ async fn run_concurrent_plans(
 
     while join_set.join_next().await.is_some() {}
     Ok(())
-}
-
-/// Expand a `TemplateTarget` with `CombinatorMode` and optional `BaselinePolicy`.
-fn expand_target(
-    t: &TemplateTarget,
-    payload_sets: &BTreeMap<String, Vec<String>>,
-    baseline: Option<&engine_core::BaselinePolicy>,
-    slot: Option<&SessionSlotSpec>,
-) -> Result<BuiltPlans, EngineError> {
-    let points: Vec<_> = t.insertion_points.iter().cloned().map(Arc::new).collect();
-    let mut out = Vec::new();
-
-    if let Some(bp) = baseline {
-        for _ in 0..bp.initial_samples {
-            let mut base_plan = t.base.clone();
-            base_plan.attribution.is_baseline = true;
-            out.push((base_plan, Vec::new()));
-        }
-    }
-
-    let sets: Vec<(&str, &Vec<String>)> = t
-        .payload_set_refs
-        .iter()
-        .map(|r| {
-            payload_sets
-                .get(r)
-                .map(|v| (r.as_str(), v))
-                .ok_or_else(|| {
-                    EngineError::InvalidTarget(format!("payload_set_ref '{r}' not found"))
-                })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut mutated_count = 0usize;
-    let push_mutated =
-        |out: &mut BuiltPlans,
-         mutated_count: &mut usize,
-         assignments: Vec<(usize, &str, usize, &String)>|
-         -> Result<(), EngineError> {
-            if let Some(bp) = baseline {
-                if let Some(every_n) = bp.every_n_requests {
-                    if every_n > 0 && *mutated_count > 0 && (*mutated_count).is_multiple_of(every_n) {
-                        let mut base_plan = t.base.clone();
-                        base_plan.attribution.is_baseline = true;
-                        out.push((base_plan, Vec::new()));
-                    }
-                }
-            }
-            let mut plan = t.base.clone();
-            let mut payloads = Vec::with_capacity(assignments.len());
-            for (ip_idx, set_ref, p_idx, payload) in &assignments {
-                let ip = &points[*ip_idx];
-                if plan.attribution.parameter_name.is_none() {
-                    plan.attribution.parameter_name =
-                        ip.parameter_name.clone().or_else(|| Some(ip.id.clone()));
-                }
-                plan.attribution.payload_set_id = Some((*set_ref).to_string());
-                plan.attribution.payload_index = Some(*p_idx as u64);
-                plan.attribution.payload_hash = Some(format!(
-                    "sha256:{}",
-                    hex::encode(Sha256::digest(payload.as_bytes()))
-                ));
-                payloads.push((ip.clone(), Bytes::copy_from_slice(payload.as_bytes())));
-            }
-            // Inserted when the request's turn comes. Trying it now shows whether that will work.
-            with_payloads(&plan, &payloads, slot)?;
-            *mutated_count += 1;
-            out.push((plan, payloads));
-            Ok(())
-        };
-
-    match t.attack_mode {
-        CombinatorMode::Sniper => {
-            let Some((set_ref, list)) = sets.first() else {
-                return Ok(out);
-            };
-            for ip_idx in 0..t.insertion_points.len() {
-                for (p_idx, payload) in list.iter().enumerate() {
-                    push_mutated(
-                        &mut out,
-                        &mut mutated_count,
-                        vec![(ip_idx, *set_ref, p_idx, payload)],
-                    )?;
-                }
-            }
-        }
-        CombinatorMode::BatteringRam => {
-            let Some((set_ref, list)) = sets.first() else {
-                return Ok(out);
-            };
-            for (p_idx, payload) in list.iter().enumerate() {
-                let all: Vec<_> = (0..t.insertion_points.len())
-                    .map(|ip_idx| (ip_idx, *set_ref, p_idx, payload))
-                    .collect();
-                push_mutated(&mut out, &mut mutated_count, all)?;
-            }
-        }
-        CombinatorMode::Pitchfork => {
-            let min_len = sets.iter().map(|(_, s)| s.len()).min().unwrap_or(0);
-            let count = t.insertion_points.len().min(sets.len());
-            for row in 0..min_len {
-                let mut assigns = Vec::with_capacity(count);
-                for (ip_idx, (set_ref, list)) in sets.iter().enumerate().take(count) {
-                    assigns.push((ip_idx, *set_ref, row, &list[row]));
-                }
-                push_mutated(&mut out, &mut mutated_count, assigns)?;
-            }
-        }
-        CombinatorMode::ClusterBomb => {
-            let count = t.insertion_points.len().min(sets.len());
-            if count == 0 {
-                return Ok(out);
-            }
-            let mut indices = vec![0usize; count];
-            if sets[..count].iter().any(|(_, s)| s.is_empty()) {
-                return Ok(out);
-            }
-            loop {
-                let assigns: Vec<_> = (0..count)
-                    .map(|i| (i, sets[i].0, indices[i], &sets[i].1[indices[i]]))
-                    .collect();
-                push_mutated(&mut out, &mut mutated_count, assigns)?;
-
-                let mut carry = true;
-                for i in (0..count).rev() {
-                    if carry {
-                        indices[i] += 1;
-                        if indices[i] >= sets[i].1.len() {
-                            indices[i] = 0;
-                        } else {
-                            carry = false;
-                        }
-                    }
-                }
-                if carry {
-                    break;
-                }
-            }
-        }
-    }
-
-    Ok(out)
 }
