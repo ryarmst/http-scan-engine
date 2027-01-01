@@ -222,7 +222,14 @@ struct RateLimiterState {
     policy: RatePolicy,
     effective_rps: Option<f64>,
     next_allowed: Instant,
+    /// Nothing is sent before this, whatever the rate.
+    held_until: Option<Instant>,
+    /// When the last requests got their turn, to know the rate of a job that has no limit.
+    recent: VecDeque<Instant>,
 }
+
+/// How many turns the observed rate is taken from.
+const RECENT_TURNS: usize = 32;
 
 impl JobRateLimiter {
     pub fn new(policy: RatePolicy) -> Self {
@@ -234,6 +241,8 @@ impl JobRateLimiter {
                 policy,
                 effective_rps,
                 next_allowed: Instant::now(),
+                held_until: None,
+                recent: VecDeque::with_capacity(RECENT_TURNS),
             }),
         }
     }
@@ -254,10 +263,24 @@ impl JobRateLimiter {
     /// Step down effective RPS by `factor` (e.g. 0.5) down to `min_floor`.
     pub async fn throttle(&self, factor: f32, min_floor: f64) -> Option<f64> {
         let mut st = self.state.lock().await;
-        let current = st.effective_rps.unwrap_or(50.0);
+        // Without a limit, the step down starts from the rate at which the job really sends.
+        let observed = match (st.recent.front(), st.recent.back()) {
+            (Some(first), Some(last)) if st.recent.len() > 1 && last > first => {
+                Some((st.recent.len() - 1) as f64 / last.duration_since(*first).as_secs_f64())
+            }
+            _ => None,
+        };
+        let current = st.effective_rps.or(observed).unwrap_or(50.0);
         let next = (current * factor as f64).max(min_floor.max(0.1));
         st.effective_rps = Some(next);
         Some(next)
+    }
+
+    /// Lets no request have its turn for this long, such as after a `Retry-After`.
+    pub async fn hold_for(&self, duration: Duration) {
+        let until = Instant::now() + duration;
+        let mut st = self.state.lock().await;
+        st.held_until = Some(st.held_until.map_or(until, |held| held.max(until)));
     }
 
     pub async fn effective_rps(&self) -> Option<f64> {
@@ -281,10 +304,23 @@ impl JobRateLimiter {
         let (sleep_dur, jitter_max) = {
             let mut st = self.state.lock().await;
             let jitter = st.policy.jitter;
+            let now = Instant::now();
+            if st.recent.len() == RECENT_TURNS {
+                st.recent.pop_front();
+            }
+            st.recent.push_back(now);
+            let held = match st.held_until {
+                Some(until) if until > now => until.duration_since(now),
+                _ => {
+                    st.held_until = None;
+                    Duration::ZERO
+                }
+            };
             match st.effective_rps {
                 Some(rps) if rps > 0.0 => {
                     let interval = Duration::from_secs_f64(1.0 / rps);
-                    let now = Instant::now();
+                    // After a hold, the turns go on at the rate, and not all at once.
+                    st.next_allowed = st.next_allowed.max(now + held);
                     let wait = if now >= st.next_allowed {
                         st.next_allowed = now + interval;
                         Duration::ZERO
@@ -295,12 +331,7 @@ impl JobRateLimiter {
                     };
                     (wait, jitter)
                 }
-                _ => {
-                    if jitter.is_zero() {
-                        return;
-                    }
-                    (Duration::ZERO, jitter)
-                }
+                _ => (held, jitter),
             }
         };
 

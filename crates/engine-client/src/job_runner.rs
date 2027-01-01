@@ -196,7 +196,16 @@ impl JobControlInner {
         result: Result<(), EngineError>,
         start: Instant,
     ) -> Result<JobSummary, EngineError> {
-        let _ = self.sink.flush().await;
+        // A job whose results could not all be stored hasn't done its work, whatever it sent.
+        let stored = self.sink.finish_job(self.job_id).await;
+        let result = match (result, stored) {
+            (Ok(()), Err(e)) => Err(e),
+            (result, Err(e)) => {
+                *self.error.lock().await = Some(e.to_string());
+                result
+            }
+            (result, Ok(())) => result,
+        };
         let (final_state, err) = if self.cancelled.load(Ordering::SeqCst) {
             (JobState::Cancelled, None)
         } else if self.aborted.load(Ordering::SeqCst) {
@@ -948,6 +957,8 @@ impl ScanContext {
                         ts: Utc::now(),
                     })
                     .await;
+                // The whole job waits, and not only the task that got this answer.
+                self.inner.rate_limiter.hold_for(duration).await;
                 // The record of this answer is stored after the wait, and a cancelled job has nothing to wait for.
                 tokio::select! {
                     () = tokio::time::sleep(duration) => {}
@@ -1284,44 +1295,44 @@ pub async fn spawn_scan_job(
                         if r > 0 && !round_delay.is_zero() {
                             tokio::time::sleep(*round_delay).await;
                         }
-                        if !setup.is_empty() {
-                            let _ = execute_flow_steps(
-                                &ctx,
-                                setup,
-                                &[],
-                                engine_core::CookieJarMode::UseSessionSlot,
-                                setup.len().max(8),
-                                &format!("round-{r}-setup"),
-                                &BTreeMap::new(),
-                                &BTreeMap::new(),
-                                false,
-                            )
-                            .await
-                            .steps?;
+                        let steps = |steps: &'static str| format!("round-{r}-{steps}");
+                        let run_steps = |list: &[engine_core::FlowStep], name: String| {
+                            let (ctx, list) = (ctx.clone(), list.to_vec());
+                            async move {
+                                execute_flow_steps(
+                                    &ctx,
+                                    &list,
+                                    &[],
+                                    engine_core::CookieJarMode::UseSessionSlot,
+                                    list.len().max(8),
+                                    &name,
+                                    &BTreeMap::new(),
+                                    &BTreeMap::new(),
+                                    false,
+                                )
+                                .await
+                                .steps
+                                .map(|_| ())
+                            }
+                        };
+                        let round = async {
+                            if !setup.is_empty() {
+                                run_steps(setup, steps("setup")).await?;
+                            }
+                            let mut prepared_items = Vec::with_capacity(items.len());
+                            for item in items {
+                                prepared_items.push(ctx.prepare_plan_for_gate(item.clone(), &BTreeMap::new()).await?);
+                            }
+                            ctx.release_plans(strategy.clone(), prepared_items).await.map(|_| ())
                         }
-                        let mut prepared_items = Vec::with_capacity(items.len());
-                        for item in items {
-                            let prepared = ctx
-                                .prepare_plan_for_gate(item.clone(), &BTreeMap::new())
-                                .await?;
-                            prepared_items.push(prepared);
-                        }
-                        ctx.release_plans(strategy.clone(), prepared_items).await?;
-                        if !teardown.is_empty() {
-                            let _ = execute_flow_steps(
-                                &ctx,
-                                teardown,
-                                &[],
-                                engine_core::CookieJarMode::UseSessionSlot,
-                                teardown.len().max(8),
-                                &format!("round-{r}-teardown"),
-                                &BTreeMap::new(),
-                                &BTreeMap::new(),
-                                false,
-                            )
-                            .await
-                            .steps?;
-                        }
+                        .await;
+                        // The teardown undoes what the setup did, so it also runs after a round that failed. A job
+                        // that was stopped sends nothing more, and so not this either.
+                        let torn_down = match teardown.is_empty() || ctx.still_going().is_err() {
+                            true => Ok(()),
+                            false => run_steps(teardown, steps("teardown")).await,
+                        };
+                        round.and(torn_down)?;
                     }
                     Ok(())
                 }

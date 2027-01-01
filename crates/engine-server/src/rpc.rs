@@ -16,7 +16,7 @@ use engine_ws::{WsConnectOptions, WsFrame};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::state::ServerState;
+use crate::state::{blocking, ServerState};
 
 #[derive(Debug, Deserialize)]
 pub struct RpcRequest {
@@ -42,6 +42,9 @@ pub struct RpcResponse {
 pub struct RpcError {
     pub code: i32,
     pub message: String,
+    /// `{ "kind": ... }` for an error of the engine, with the name that `error_kind` has in results.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 impl RpcResponse {
@@ -62,6 +65,7 @@ impl RpcResponse {
             error: Some(RpcError {
                 code,
                 message: message.into(),
+                data: None,
             }),
         }
     }
@@ -136,16 +140,36 @@ pub async fn rpc_handler(
     let id = req.id.clone();
     let resp = match dispatch_rpc(&state, &req.method, req.params).await {
         Ok(val) => RpcResponse::ok(id, val),
-        Err((code, msg)) => RpcResponse::err(id, code, msg),
+        Err((code, msg)) => {
+            let mut resp = RpcResponse::err(id, code, msg.message);
+            if let (Some(error), Some(kind)) = (resp.error.as_mut(), msg.kind) {
+                error.data = Some(json!({ "kind": kind }));
+            }
+            resp
+        }
     };
     (StatusCode::OK, Json(resp))
 }
+
+/// What went wrong, and for an error of the engine, its kind.
+struct Failure {
+    message: String,
+    kind: Option<&'static str>,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self { message, kind: None }
+    }
+}
+
+type Failed = (i32, Failure);
 
 async fn dispatch_rpc(
     state: &Arc<ServerState>,
     method: &str,
     params: Value,
-) -> Result<Value, (i32, String)> {
+) -> Result<Value, Failed> {
     match method {
         "engine.capabilities" => Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -249,7 +273,7 @@ async fn dispatch_rpc(
                 .job_status(&p.job_id)
                 .await
                 .map_err(engine_err)?
-                .ok_or_else(|| (-32004, format!("job not found: {}", p.job_id)))?;
+                .ok_or_else(|| not_found(format!("job not found: {}", p.job_id)))?;
             serde_json::to_value(snap).map_err(ser_err)
         }
 
@@ -415,7 +439,8 @@ async fn dispatch_rpc(
             if let Some(id) = &filter.job_id {
                 filter.job_id = Some(state.stored_job_id(id).await.map_err(engine_err)?);
             }
-            let rows = state.sqlite.query_summaries(&filter).map_err(engine_err)?;
+            let sqlite = state.sqlite.clone();
+            let rows = blocking(move || sqlite.query_summaries(&filter)).await.map_err(engine_err)?;
             Ok(json!({ "rows": rows }))
         }
 
@@ -426,11 +451,11 @@ async fn dispatch_rpc(
                 exchange_id: String,
             }
             let p: P = serde_json::from_value(params).map_err(bad_params)?;
-            let rec = state
-                .sqlite
-                .get_exchange(&p.exchange_id)
+            let (sqlite, id) = (state.sqlite.clone(), p.exchange_id.clone());
+            let rec = blocking(move || sqlite.get_exchange(&id))
+                .await
                 .map_err(engine_err)?
-                .ok_or_else(|| (-32004, format!("exchange not found: {}", p.exchange_id)))?;
+                .ok_or_else(|| not_found(format!("exchange not found: {}", p.exchange_id)))?;
             serde_json::to_value(rec).map_err(ser_err)
         }
 
@@ -451,9 +476,10 @@ async fn dispatch_rpc(
                 serde_json::from_value(params).map_err(bad_params)?;
             let job_id = filter
                 .job_id
-                .ok_or_else(|| (-32602, "jobId is missing".to_string()))?;
+                .ok_or_else(|| (-32602, "jobId is missing".to_string().into()))?;
             filter.job_id = Some(state.stored_job_id(&job_id).await.map_err(engine_err)?);
-            let summary = state.sqlite.summarize(&filter, &group_by, order).map_err(engine_err)?;
+            let sqlite = state.sqlite.clone();
+            let summary = blocking(move || sqlite.summarize(&filter, &group_by, order)).await.map_err(engine_err)?;
             serde_json::to_value(summary).map_err(ser_err)
         }
 
@@ -467,28 +493,29 @@ async fn dispatch_rpc(
             }
             let p: P = serde_json::from_value(params).map_err(bad_params)?;
             let job_id = state.stored_job_id(&p.job_id).await.map_err(engine_err)?;
-            let ids: Vec<String> = match p.exchange_ids {
-                Some(list) => list,
-                None => state
-                    .sqlite
-                    .query_summaries(&ExchangeQueryFilter {
-                        job_id: Some(job_id),
-                        ..Default::default()
-                    })
-                    .map_err(engine_err)?
-                    .into_iter()
-                    .map(|r| r.exchange_id)
-                    .collect(),
-            };
-            let mut entries = Vec::with_capacity(ids.len());
-            let mut hashes = Vec::with_capacity(ids.len());
-            for id in ids {
-                if let Some(rec) = state.sqlite.get_exchange(&id).map_err(engine_err)? {
+            // Reading and converting thousands of exchanges takes a while, so it doesn't run on a thread that
+            // serves requests.
+            let sqlite = state.sqlite.clone();
+            let (entries, hashes) = blocking(move || {
+                let ids: Vec<String> = match p.exchange_ids {
+                    Some(list) => list,
+                    None => sqlite
+                        .query_summaries(&ExchangeQueryFilter { job_id: Some(job_id), ..Default::default() })?
+                        .into_iter()
+                        .map(|r| r.exchange_id)
+                        .collect(),
+                };
+                let mut entries = Vec::with_capacity(ids.len());
+                let mut hashes = Vec::with_capacity(ids.len());
+                for rec in sqlite.get_exchanges(&ids)? {
                     let har = exchange_to_wasms_har(&rec, p.redaction.as_ref(), "http-engine");
                     hashes.push(har.hash.clone());
                     entries.push(har);
                 }
-            }
+                Ok((entries, hashes))
+            })
+            .await
+            .map_err(engine_err)?;
             Ok(json!({ "entries": entries, "hashes": hashes }))
         }
 
@@ -525,7 +552,7 @@ async fn dispatch_rpc(
             let ws = state
                 .get_ws(&p.ws_id)
                 .await
-                .ok_or_else(|| (-32004, format!("WebSocket session '{}' not found", p.ws_id)))?;
+                .ok_or_else(|| not_found(format!("WebSocket session '{}' not found", p.ws_id)))?;
             let rec = ws
                 .lock()
                 .await
@@ -548,7 +575,7 @@ async fn dispatch_rpc(
             let ws = state
                 .get_ws(&p.ws_id)
                 .await
-                .ok_or_else(|| (-32004, format!("WebSocket session '{}' not found", p.ws_id)))?;
+                .ok_or_else(|| not_found(format!("WebSocket session '{}' not found", p.ws_id)))?;
             let recs = ws
                 .lock()
                 .await
@@ -570,7 +597,7 @@ async fn dispatch_rpc(
             let ws = state
                 .get_ws(&p.ws_id)
                 .await
-                .ok_or_else(|| (-32004, format!("WebSocket session '{}' not found", p.ws_id)))?;
+                .ok_or_else(|| not_found(format!("WebSocket session '{}' not found", p.ws_id)))?;
             let rec = ws
                 .lock()
                 .await
@@ -598,7 +625,7 @@ async fn dispatch_rpc(
             Ok(json!({ "closed": closed }))
         }
 
-        other => Err((-32601, format!("method not found: {other}"))),
+        other => Err((-32601, format!("method not found: {other}").into())),
     }
 }
 
@@ -614,14 +641,25 @@ fn default_true() -> bool {
     true
 }
 
-fn bad_params(e: serde_json::Error) -> (i32, String) {
-    (-32602, format!("invalid params: {e}"))
+fn bad_params(e: serde_json::Error) -> Failed {
+    (-32602, format!("invalid params: {e}").into())
 }
 
-fn engine_err(e: engine_core::EngineError) -> (i32, String) {
-    (-32000, e.to_string())
+/// `-32004` for what isn't there, whichever method was asked, and `-32000` for the rest.
+fn engine_err(e: engine_core::EngineError) -> Failed {
+    let code = match e {
+        engine_core::EngineError::NotFound(_) => NOT_FOUND,
+        _ => -32000,
+    };
+    (code, Failure { message: e.to_string(), kind: Some(e.kind()) })
 }
 
-fn ser_err(e: serde_json::Error) -> (i32, String) {
-    (-32603, format!("serialization error: {e}"))
+fn not_found(message: String) -> Failed {
+    (NOT_FOUND, Failure { message, kind: Some("not_found") })
+}
+
+const NOT_FOUND: i32 = -32004;
+
+fn ser_err(e: serde_json::Error) -> Failed {
+    (-32603, format!("serialization error: {e}").into())
 }

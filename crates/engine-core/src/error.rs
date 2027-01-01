@@ -56,6 +56,10 @@ pub enum EngineError {
     #[error("{0} (a request was sent twice, because a reused connection closed without a response)")]
     Resent(Box<EngineError>),
 
+    /// The job, session or exchange that was asked for isn't known.
+    #[error("{0}")]
+    NotFound(String),
+
     #[error("batch error: {0}")]
     Batch(String),
 
@@ -95,6 +99,7 @@ impl EngineError {
             EngineError::Timeout { .. } => "timeout",
             EngineError::ConnectionClosed(_) | EngineError::NotProcessed(_) => "connection_closed",
             EngineError::Resent(err) => err.kind(),
+            EngineError::NotFound(_) => "not_found",
             EngineError::Batch(_) => "batch",
             EngineError::Io(_) => "io",
         }
