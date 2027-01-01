@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
@@ -94,14 +95,36 @@ pub async fn health_handler() -> impl IntoResponse {
 pub async fn rpc_handler(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(req): Json<RpcRequest>,
+    body: Body,
 ) -> impl IntoResponse {
+    // Every answer is a JSON-RPC one, also to a request that can't be read, because clients parse what they get.
+    // Such a request has no ID that could be trusted, so the answer has none.
+    let refused = |status, code, message: String| (status, Json(RpcResponse::err(Value::Null, code, message)));
+    // Before the body is read, so that nobody without the token can make the daemon hold a large one.
     if !check_bearer_auth(&headers, &state.config.auth_token) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(RpcResponse::err(req.id, -32001, "unauthorized: invalid bearer token")),
-        );
+        return refused(StatusCode::UNAUTHORIZED, -32001, "unauthorized: invalid bearer token".into());
     }
+    let max = state.config.max_request_bytes;
+    let too_large = || refused(StatusCode::PAYLOAD_TOO_LARGE, -32600, format!("the request is larger than {max} bytes (HTTP_ENGINE_MAX_REQUEST_BYTES)"));
+    let announced = headers.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    if announced.is_some_and(|length| length > max as u64) {
+        return too_large();
+    }
+    let body = match axum::body::to_bytes(body, max).await {
+        Ok(body) => body,
+        Err(e) => match e.into_inner().downcast_ref::<http_body_util::LengthLimitError>() {
+            Some(_) => return too_large(),
+            None => return refused(StatusCode::BAD_REQUEST, -32600, "the request body could not be read".into()),
+        },
+    };
+    let json: Value = match serde_json::from_slice(&body) {
+        Ok(json) => json,
+        Err(e) => return refused(StatusCode::BAD_REQUEST, -32700, format!("parse error: {e}")),
+    };
+    let req: RpcRequest = match serde_json::from_value(json) {
+        Ok(req) => req,
+        Err(e) => return refused(StatusCode::BAD_REQUEST, -32600, format!("invalid request: {e}")),
+    };
 
     if req.jsonrpc != "2.0" {
         return (

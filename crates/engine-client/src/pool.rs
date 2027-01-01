@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -12,6 +12,9 @@ use engine_h1::H1Connection;
 use engine_h2::H2MultiplexClient;
 use engine_h3::QuinnH3Connection;
 use tokio::sync::Mutex;
+
+/// How many servers are remembered for having chosen HTTP/1.1.
+const MOST_H1_CHOSEN: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PoolKey {
@@ -119,6 +122,8 @@ pub struct ConnectionPool {
     h2_shared: Mutex<HashMap<PoolKey, Vec<SharedH2Entry>>>,
     h3_shared: Mutex<HashMap<PoolKey, Vec<SharedH3Entry>>>,
     dial_locks: Mutex<HashMap<PoolKey, Arc<Mutex<()>>>>,
+    /// Keys whose server chose HTTP/1.1 when it could have chosen HTTP/2.
+    h1_chosen: std::sync::Mutex<HashSet<PoolKey>>,
     max_idle_per_key: usize,
     max_streams_per_h2: usize,
     max_streams_per_h3: usize,
@@ -137,6 +142,7 @@ impl ConnectionPool {
             h2_shared: Mutex::new(HashMap::new()),
             h3_shared: Mutex::new(HashMap::new()),
             dial_locks: Mutex::new(HashMap::new()),
+            h1_chosen: std::sync::Mutex::new(HashSet::new()),
             max_idle_per_key,
             max_streams_per_h2: max_streams_per_h2.max(1),
             max_streams_per_h3: max_streams_per_h3.max(1),
@@ -150,6 +156,26 @@ impl ConnectionPool {
         map.entry(key.clone())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    /// Whether the server of this key last chose HTTP/1.1. Its connections can't be shared, so there is nothing to
+    /// wait for, and each request dials for itself.
+    pub fn chose_h1(&self, key: &PoolKey) -> bool {
+        self.h1_chosen.lock().unwrap().contains(key)
+    }
+
+    /// Remembers what the server chose on a new connection.
+    pub fn note_choice(&self, key: &PoolKey, h1: bool) {
+        let mut chosen = self.h1_chosen.lock().unwrap();
+        if h1 {
+            // Forgetting them only costs the first requests to each a wait, and a daemon runs for long.
+            if chosen.len() >= MOST_H1_CHOSEN {
+                chosen.clear();
+            }
+            chosen.insert(key.clone());
+        } else {
+            chosen.remove(key);
+        }
     }
 
     /// Check out an idle HTTP/1.1 keep-alive connection.

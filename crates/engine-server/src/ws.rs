@@ -11,6 +11,7 @@ use engine_core::{RatePolicy, SessionSlotUpdate};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::Mutex;
 
 use crate::rpc::check_bearer_auth;
@@ -108,7 +109,20 @@ async fn handle_socket(socket: WebSocket, state: Arc<ServerState>) {
     let out_tx_bus = out_tx.clone();
     let filter_bus = filter.clone();
     let bus_forwarder = tokio::spawn(async move {
-        while let Ok(msg) = bus_rx.recv().await {
+        loop {
+            let msg = match bus_rx.recv().await {
+                Ok(msg) => msg,
+                // The client read too slowly and messages were dropped. It is told how many, and goes on getting
+                // the later ones. The results themselves are all in the database.
+                Err(RecvError::Lagged(missed)) => {
+                    let notice = json!({ "type": "lagged", "missed": missed }).to_string();
+                    if out_tx_bus.send(notice).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                Err(RecvError::Closed) => break,
+            };
             let payload_str = {
                 let f = filter_bus.lock().await;
                 match msg {

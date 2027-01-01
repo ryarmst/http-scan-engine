@@ -460,7 +460,8 @@ impl DefaultHttpEngine {
             effective_proto,
             ProtocolPreference::Http2Only | ProtocolPreference::Http2PriorKnowledge
         ) || (effective_proto == ProtocolPreference::Auto
-            && dial_target.scheme == Scheme::Https);
+            && dial_target.scheme == Scheme::Https
+            && !self.inner.pool.chose_h1(&pool_key));
 
         let maybe_dial_guard = if coalesce_h2 {
             let dl = self.inner.pool.dial_lock(&pool_key).await;
@@ -481,7 +482,9 @@ impl DefaultHttpEngine {
                     .build_record(plan, out.sent_request, out.response, out.metrics, meta)
                     .await);
             }
-            Some(g)
+            // The dial that this one waited for found that the server speaks HTTP/1.1. Dialing one by one would
+            // only make every request wait for the handshakes of all those before it.
+            (!self.inner.pool.chose_h1(&pool_key)).then_some(g)
         } else {
             None
         };
@@ -501,6 +504,10 @@ impl DefaultHttpEngine {
             tls: connected.tls,
             stream_id: None,
         };
+
+        if effective_proto == ProtocolPreference::Auto && dial_target.scheme == Scheme::Https {
+            self.inner.pool.note_choice(&pool_key, connected.protocol != Protocol::Http2);
+        }
 
         match connected.protocol {
             Protocol::Http2 => {

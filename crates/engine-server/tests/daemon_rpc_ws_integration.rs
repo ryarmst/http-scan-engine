@@ -737,3 +737,100 @@ async fn sessions_can_be_read_back_and_are_not_saved_with_the_job() {
     assert!(saved.contains("slots") && !saved.contains("SECRET"), "{saved}");
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+async fn post_rpc(port: u16, token: Option<&str>, body: Vec<u8>) -> (Option<u16>, Value) {
+    let client = HttpEngineBuilder::new().build().unwrap();
+    let mut req = WireRequest::post("/rpc").with_header("Content-Type", "application/json").with_body(body);
+    if let Some(token) = token {
+        req = req.with_header("Authorization", format!("Bearer {token}"));
+    }
+    let rec = client.send(RequestPlan::new(Target::http("127.0.0.1", port), req)).await.unwrap();
+    let body = rec.response.unwrap().body;
+    let json = serde_json::from_slice(&body).unwrap_or_else(|e| panic!("not JSON ({e}): {}", String::from_utf8_lossy(&body)));
+    (rec.metrics.status_code, json)
+}
+
+#[tokio::test]
+async fn large_requests_are_accepted_and_every_refusal_is_json_rpc() {
+    let serve = |max_request_bytes: Option<usize>| async move {
+        let mut config = ServerConfig { auth_token: "t".into(), ..ServerConfig::default() };
+        if let Some(max) = max_request_bytes {
+            config.max_request_bytes = max;
+        }
+        let (app, _state) = build_app(config).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        port
+    };
+    let items: Vec<String> = (0..300_000).map(|i| format!("payload-{i:06}")).collect();
+    let put = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 7, "method": "payloads.put", "params": { "items": items }})).unwrap();
+    assert!(put.len() > 4_000_000);
+
+    let port = serve(None).await;
+    let (status, answer) = post_rpc(port, Some("t"), put.clone()).await;
+    assert_eq!((status, &answer["result"]["count"], &answer["id"]), (Some(200), &json!(300_000), &json!(7)));
+
+    let (status, answer) = post_rpc(port, Some("t"), b"{not json".to_vec()).await;
+    assert_eq!((status, &answer["error"]["code"], &answer["id"]), (Some(400), &json!(-32700), &Value::Null));
+    let (status, answer) = post_rpc(port, Some("t"), b"[1, 2]".to_vec()).await;
+    assert_eq!((status, &answer["error"]["code"]), (Some(400), &json!(-32600)));
+    // Without the token, nothing is said about the request itself.
+    let (status, answer) = post_rpc(port, None, b"{not json".to_vec()).await;
+    assert_eq!((status, &answer["error"]["code"]), (Some(401), &json!(-32001)));
+
+    // A little over the limit, so that it is all written before the answer comes.
+    let port = serve(Some(100_000)).await;
+    let put = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 7, "method": "payloads.put", "params": { "items": &items[..8000] }})).unwrap();
+    assert!(put.len() > 100_000 && put.len() < 200_000);
+    let (status, answer) = post_rpc(port, Some("t"), put).await;
+    assert_eq!((status, &answer["error"]["code"]), (Some(413), &json!(-32600)));
+    assert!(answer["error"]["message"].as_str().unwrap().contains("HTTP_ENGINE_MAX_REQUEST_BYTES"), "{answer}");
+}
+
+#[tokio::test]
+async fn a_subscriber_that_falls_behind_is_told_and_still_gets_later_messages() {
+    use engine_core::{EngineEvent, JobId, JobState};
+    use engine_server::BusMessage;
+
+    let (app, state) = build_app(ServerConfig { auth_token: "t".into(), ..ServerConfig::default() }).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws?token=t")).await.unwrap();
+    ws.send(WsMsg::Text(json!({"type": "subscribe"}).to_string().into())).await.unwrap();
+    let subscribed: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(subscribed["type"], "subscribed");
+
+    let job_id = JobId::new();
+    let event = |reason: &str| BusMessage::Event {
+        job_id: job_id.prefixed(),
+        channel: "lifecycle",
+        event: EngineEvent::JobLifecycle { job_id, state: JobState::Running, reason: Some(reason.into()), ts: chrono::Utc::now() },
+    };
+    // More than the bus holds, and sent without a pause, so the subscriber can't have read them in between.
+    for i in 0..5000 {
+        state.bus_tx.send(event(&format!("n{i}"))).unwrap();
+    }
+    macro_rules! next {
+        () => {{
+            let frame = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("a message").unwrap().unwrap();
+            serde_json::from_str::<Value>(frame.to_text().unwrap()).unwrap()
+        }};
+    }
+    let first = next!();
+    assert_eq!(first["type"], "lagged", "{first}");
+    assert!(first["missed"].as_u64().unwrap() >= 3000, "{first}");
+
+    state.bus_tx.send(event("after")).unwrap();
+    loop {
+        let message = next!();
+        if message["reason"] == "after" {
+            break;
+        }
+    }
+}

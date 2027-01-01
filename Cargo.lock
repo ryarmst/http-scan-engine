@@ -529,6 +529,7 @@ dependencies = [
  "engine-script",
  "engine-ws",
  "futures-util",
+ "http-body-util",
  "serde",
  "serde_json",
  "tokio",

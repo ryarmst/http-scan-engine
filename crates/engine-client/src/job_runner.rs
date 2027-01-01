@@ -111,7 +111,7 @@ impl JobControlInner {
     async fn set_state(&self, new_state: JobState, reason: Option<PauseReason>) -> bool {
         {
             let mut state = self.state.lock().await;
-            if state.0.has_ended() {
+            if state.0.has_ended() || self.winding_down() {
                 return false;
             }
             *state = (new_state, reason.clone());
@@ -120,7 +120,26 @@ impl JobControlInner {
         true
     }
 
-    /// Sets the final state, also over a `Cancelled` or `Aborted` that was set while the job was still winding down.
+    /// Whether the job was cancelled or aborted, and only waits for the requests that it had already sent.
+    fn winding_down(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst) || self.aborted.load(Ordering::SeqCst)
+    }
+
+    /// Stops the job from sending more. The caller has set `cancelled` or `aborted`. The state stays `Running` with
+    /// the reason until `finish` has stored the last record, so that a state which has ended means that nothing more
+    /// is sent or stored. Clients read the results as soon as they see such a state.
+    async fn wind_down(&self, reason: PauseReason) {
+        {
+            let mut state = self.state.lock().await;
+            if state.0.has_ended() {
+                return;
+            }
+            *state = (JobState::Running, Some(reason.clone()));
+        }
+        self.announce(JobState::Running, Some(reason)).await;
+    }
+
+    /// Sets the final state. Only `finish` does, once the sink has everything.
     async fn set_final_state(&self, new_state: JobState, reason: Option<PauseReason>) {
         *self.state.lock().await = (new_state, reason.clone());
         self.announce(new_state, reason).await;
@@ -202,7 +221,12 @@ impl JobControlInner {
             self.done.send_replace(true);
             return Err(e);
         }
-        self.set_final_state(final_state, None).await;
+        // Why it was cancelled or aborted stays with the state.
+        let reason = match final_state {
+            JobState::Completed => None,
+            _ => self.state.lock().await.1.clone(),
+        };
+        self.set_final_state(final_state, reason).await;
         self.done.send_replace(true);
         Ok(JobSummary {
             job_id: self.job_id,
@@ -245,6 +269,25 @@ impl ScanContext {
                 return Ok(());
             }
             notified.await;
+        }
+    }
+
+    /// Ends once the job was cancelled or aborted.
+    async fn stopped(&self) {
+        loop {
+            let notified = self.inner.pause_notify.notified();
+            if self.still_going().is_err() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Waits until the slot is renewed, or the job is stopped. Nobody renews the slot of a stopped job.
+    async fn wait_for_slot(&self, slot_id: &str) {
+        tokio::select! {
+            () = self.inner.slots.wait_until_active(slot_id) => {}
+            () = self.stopped() => {}
         }
     }
 
@@ -294,7 +337,7 @@ impl ScanContext {
                         ts: Utc::now(),
                     })
                     .await;
-                self.inner.slots.wait_until_active(&sid).await;
+                self.wait_for_slot(&sid).await;
                 return;
             }
         }
@@ -534,11 +577,14 @@ impl ScanContext {
             *attempted = Some((base_plan.clone(), None));
 
             // Wait on engine-wide keyed RateBudgets + per-job RPS pacer.
-            self.inner
-                .rate_budgets
-                .acquire(&base_plan.target.host, slot_opt.as_deref())
-                .await;
-            self.inner.rate_limiter.acquire_pace().await;
+            // A job that is cancelled meanwhile doesn't wait for a turn that it won't use.
+            tokio::select! {
+                () = async {
+                    self.inner.rate_budgets.acquire(&base_plan.target.host, slot_opt.as_deref()).await;
+                    self.inner.rate_limiter.acquire_pace().await;
+                } => {}
+                () = self.stopped() => {}
+            }
             // Its turn can come long after the job was paused or cancelled.
             if let Err(stopped) = self.checkpoint().await {
                 *attempted = None;
@@ -644,8 +690,10 @@ impl ScanContext {
                                     }
                                     if attempt < max_retries {
                                         attempt += 1;
-                                        // Hold & retry once the slot is refreshed and resumed!
-                                        self.inner.slots.wait_until_active(slot_id).await;
+                                        // Hold & retry once the slot is refreshed and resumed! If the job is stopped
+                                        // instead, the checkpoint ends this without a record: the answer only says
+                                        // that the session had ended, and clients send such a request again.
+                                        self.wait_for_slot(slot_id).await;
                                         continue;
                                     }
                                 }
@@ -724,16 +772,11 @@ impl ScanContext {
                             .await;
                     }
                     TriggerAction::Abort => {
-                        self.inner.aborted.store(true, Ordering::SeqCst);
-                        self.inner
-                            .set_state(
-                                JobState::Aborted,
-                                Some(PauseReason::safety(
-                                    &rule.id,
-                                    "inline trigger rule aborted job",
-                                )),
-                            )
-                            .await;
+                        if !self.inner.aborted.swap(true, Ordering::SeqCst) {
+                            self.inner
+                                .wind_down(PauseReason::safety(&rule.id, "inline trigger rule aborted job"))
+                                .await;
+                        }
                     }
                 }
             }
@@ -905,7 +948,11 @@ impl ScanContext {
                         ts: Utc::now(),
                     })
                     .await;
-                tokio::time::sleep(duration).await;
+                // The record of this answer is stored after the wait, and a cancelled job has nothing to wait for.
+                tokio::select! {
+                    () = tokio::time::sleep(duration) => {}
+                    () = self.stopped() => {}
+                }
             }
             HealthDecision::Throttle { rule, detail } => {
                 let eff_rps = self
@@ -975,7 +1022,7 @@ impl JobHandle {
 
     pub async fn resume(&self) -> Result<(), EngineError> {
         // The health of a job that has ended stays as it was.
-        if !self.inner.state.lock().await.0.has_ended() {
+        if !self.inner.state.lock().await.0.has_ended() && !self.inner.winding_down() {
             self.inner.health.lock().await.reset_after_resume();
         }
         self.inner.set_state(JobState::Running, None).await;
@@ -1031,15 +1078,14 @@ impl JobHandle {
         })
     }
 
+    /// Stops the job from sending more. Its state becomes `Cancelled` once the requests that were already sent have
+    /// their answers and their records. Until then it is `Running`, with the cancel as the reason.
     pub async fn cancel(&self) -> Result<(), EngineError> {
-        self.inner.cancelled.store(true, Ordering::SeqCst);
+        if self.inner.state.lock().await.0.has_ended() || self.inner.cancelled.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
         self.inner.slots.unblock_all_for_cancel().await;
-        self.inner
-            .set_state(
-                JobState::Cancelled,
-                Some(PauseReason::operator("cancelled by caller")),
-            )
-            .await;
+        self.inner.wind_down(PauseReason::operator("cancelled by caller")).await;
         Ok(())
     }
 
@@ -1400,12 +1446,18 @@ async fn run_concurrent_plans(
     plans: impl Iterator<Item = (RequestPlan, Payloads)> + Send,
 ) -> Result<(), EngineError> {
     let mut join_set = JoinSet::new();
+    let mut stopped = Ok(());
 
     for (plan, applied) in plans {
         // Continuously drain completed tasks so memory stays O(max_concurrency).
         while join_set.try_join_next().is_some() {}
 
-        ctx.checkpoint().await?;
+        // The requests that are already sent still get their answers and their records. Leaving here at once would
+        // drop them with the set, although the server has seen them.
+        if let Err(e) = ctx.checkpoint().await {
+            stopped = Err(e);
+            break;
+        }
         let permit = ctx.inner.concurrency_gate.acquire().await;
         let ctx_c = ctx.clone();
         join_set.spawn(async move {
@@ -1417,5 +1469,5 @@ async fn run_concurrent_plans(
     }
 
     while join_set.join_next().await.is_some() {}
-    Ok(())
+    stopped
 }

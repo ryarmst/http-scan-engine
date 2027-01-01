@@ -40,6 +40,8 @@ pub struct ServerConfig {
     pub max_streams_per_h3_conn: usize,
     /// `jobs.create` refuses a job with more requests.
     pub max_job_requests: u64,
+    /// `/rpc` refuses a larger request. Payload lists and jobs with their requests written out come this way.
+    pub max_request_bytes: usize,
 }
 
 impl Default for ServerConfig {
@@ -55,6 +57,7 @@ impl Default for ServerConfig {
             max_streams_per_h2_conn: 100,
             max_streams_per_h3_conn: 100,
             max_job_requests: DEFAULT_MAX_JOB_REQUESTS,
+            max_request_bytes: 256 * 1024 * 1024,
         }
     }
 }
