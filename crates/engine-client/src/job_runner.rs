@@ -539,6 +539,11 @@ impl ScanContext {
                 .acquire(&base_plan.target.host, slot_opt.as_deref())
                 .await;
             self.inner.rate_limiter.acquire_pace().await;
+            // Its turn can come long after the job was paused or cancelled.
+            if let Err(stopped) = self.checkpoint().await {
+                *attempted = None;
+                return Err(stopped);
+            }
 
             // Deterministic Materialization Pipeline:
             // 1. SessionSlot placements + cookies + $slot.* vars

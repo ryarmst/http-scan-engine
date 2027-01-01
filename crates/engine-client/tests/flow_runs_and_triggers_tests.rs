@@ -199,3 +199,20 @@ async fn a_busy_server_makes_a_batch_wait_once() {
     assert_eq!((snap.state, snap.completed), (JobState::Completed, 4));
     assert!((Duration::from_millis(900)..Duration::from_secs(3)).contains(&started.elapsed()), "{:?}", started.elapsed());
 }
+
+#[tokio::test]
+async fn a_request_that_waits_for_its_turn_is_not_sent_after_a_cancel() {
+    let (target, paths) = spawn_target().await;
+    let items = (1..=20).map(|i| get(&target, &format!("/{i}"))).collect();
+    let mut spec = job(WorkloadSpec::Requests { items }, &[]);
+    spec.rate = RatePolicy { requests_per_second: Some(5.0), ..RatePolicy::default().with_max_concurrency(8) };
+    let handle = HttpEngineBuilder::new().build().unwrap().start_job(spec, Arc::new(MemorySink::new())).await.unwrap();
+    while handle.status().await.completed < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    handle.cancel().await.unwrap();
+    let sent = paths.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(paths.lock().unwrap().len(), sent);
+    assert_eq!(handle.ended().await.state, JobState::Cancelled);
+}
