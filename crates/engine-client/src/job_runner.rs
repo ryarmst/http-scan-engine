@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use engine_core::{
     apply_derived_fields, evaluate_all_criteria, validate_criterion, AppliedPayload, BatchResult,
-    ConnectOptions, EngineError, EngineEvent, EvalContext, ExchangeId,
+    ConnectOptions, EngineError, EngineEvent, EvalContext, ExchangeId, FlowSpec, PayloadSource, RunFailure,
     ExchangeRecord, ExecutionPolicy, JobId, JobSnapshot, JobState, JobSummary, MaterializeContext, PauseReason,
     RatePolicy, RequestOptions, RequestPlan, RetentionPolicy, SafetyPolicy,
     ScanJobSpec, ScopeGuardrail, SessionSlotState, SessionSlotUpdate,
@@ -21,9 +21,9 @@ use tokio::task::JoinSet;
 
 use crate::batch::{failed_exchange, RequestBatch};
 use crate::engine::DefaultHttpEngine;
-use crate::expand::{applied, insert, resolve_payload_sets, Expansion, Payloads};
+use crate::expand::{applied, insert, resolve_payload_sets, Expansion, PayloadList, PayloadSets, Payloads};
 pub use crate::expand::ExpandedJob;
-use crate::flow::{execute_flow_spec, execute_flow_steps};
+use crate::flow::{execute_flow_spec, execute_flow_steps, FlowRun};
 use crate::pinned::PinnedConnection;
 use crate::rate::{
     AutoTuneController, DynamicConcurrencyGate, JobRateLimiter, PayloadStore, RateBudgetManager,
@@ -33,6 +33,25 @@ use crate::safety::{HealthDecision, HealthMonitor};
 use crate::session::{check_origins, SessionSlotManager, SlotObserveOutcome};
 use crate::sinks::ExchangeSink;
 use crate::HttpEngine;
+
+/// How many runs of a flow are described in a job's snapshot if they failed.
+const MOST_RUN_FAILURES: usize = 100;
+
+/// Which answers the health monitor compares with each other.
+fn baseline_key(plan: &RequestPlan) -> String {
+    plan.options
+        .baseline_key
+        .clone()
+        .or_else(|| plan.attribution.interaction_id.clone())
+        .unwrap_or_else(|| {
+            let m = plan
+                .request
+                .method_bytes()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_else(|| "REQ".into());
+            format!("{}:{}", m, plan.target.origin_url())
+        })
+}
 
 /// Programmatic scan trait executed inside a managed `ScanContext`.
 #[async_trait]
@@ -54,6 +73,7 @@ struct JobControlInner {
     health: Mutex<HealthMonitor>,
     guardrail: ScopeGuardrail,
     triggers: Vec<TriggerRule>,
+    payload_sets: PayloadSets,
     default_derived: Vec<engine_core::DerivedField>,
     safety_policy: SafetyPolicy,
     retention: RetentionPolicy,
@@ -68,6 +88,8 @@ struct JobControlInner {
     failed: AtomicU64,
     blocked: AtomicU64,
     skipped_targets: Vec<SkippedTarget>,
+    failed_runs: AtomicU64,
+    run_failures: Mutex<Vec<RunFailure>>,
     error: Mutex<Option<String>>,
     trigger_hits: AtomicU64,
     sequence: AtomicU64,
@@ -141,6 +163,8 @@ impl JobControlInner {
             failed: self.failed.load(Ordering::Relaxed),
             blocked: self.blocked.load(Ordering::Relaxed),
             skipped_targets: self.skipped_targets.clone(),
+            failed_runs: self.failed_runs.load(Ordering::Relaxed),
+            run_failures: self.run_failures.lock().await.clone(),
             trigger_hits: self.trigger_hits.load(Ordering::Relaxed),
             paused_slots,
             health,
@@ -214,12 +238,7 @@ impl ScanContext {
     /// if the job was cancelled or aborted.
     pub async fn checkpoint(&self) -> Result<(), EngineError> {
         loop {
-            if self.inner.cancelled.load(Ordering::SeqCst) {
-                return Err(EngineError::ConnectionClosed("job cancelled".into()));
-            }
-            if self.inner.aborted.load(Ordering::SeqCst) {
-                return Err(EngineError::ConnectionClosed("job aborted by safety/trigger".into()));
-            }
+            self.still_going()?;
             let notified = self.inner.pause_notify.notified();
             let is_paused = self.inner.state.lock().await.0 == JobState::Paused;
             if !is_paused {
@@ -355,8 +374,16 @@ impl ScanContext {
         match batch.release().await {
             Ok(result) => {
                 // The exchanges are in the order of the plans.
+                let mut worst = HealthDecision::Continue;
                 for (ex, plan) in result.exchanges.iter().zip(&plans) {
-                    self.record_external_exchange(ex.clone(), &plan.options).await?;
+                    let mut ex = ex.clone();
+                    worst = worst.or_worse(self.judge(&mut ex, plan, &baseline_key(plan), true).await);
+                    self.record(ex, &plan.options).await?;
+                }
+                // They went out together, so the job waits once, and not once for each of them.
+                self.apply_health_decision(worst).await;
+                if let (Some(plan), true) = (plans.first(), result.exchanges.iter().all(|ex| ex.response.is_none())) {
+                    self.unanswered(&EngineError::Batch("no request of the batch was answered".into()), &plan.options).await;
                 }
                 Ok(result)
             }
@@ -364,6 +391,9 @@ impl ScanContext {
                 let took = started.elapsed();
                 for plan in &plans {
                     self.record_failure(plan, Vec::new(), &err, took).await?;
+                }
+                if let Some(plan) = plans.first() {
+                    self.unanswered(&err, &plan.options).await;
                 }
                 Err(err)
             }
@@ -381,7 +411,7 @@ impl ScanContext {
     ) -> Result<(), EngineError> {
         let mut rec = failed_exchange(None, 0, plan, err, took);
         rec.applied_payloads = applied_payloads;
-        self.record_external_exchange(rec, &plan.options).await
+        self.record(rec, &plan.options).await
     }
 
     /// Apply SessionSlot placements & DerivedFields to prepare a `RequestPlan` for a gate.
@@ -509,6 +539,11 @@ impl ScanContext {
                 .acquire(&base_plan.target.host, slot_opt.as_deref())
                 .await;
             self.inner.rate_limiter.acquire_pace().await;
+            // Its turn can come long after the job was paused or cancelled.
+            if let Err(stopped) = self.checkpoint().await {
+                *attempted = None;
+                return Err(stopped);
+            }
 
             // Deterministic Materialization Pipeline:
             // 1. SessionSlot placements + cookies + $slot.* vars
@@ -559,21 +594,7 @@ impl ScanContext {
                 .guardrail
                 .check_url_and_safety(&url, plan.options.safety_class)?;
 
-            let baseline_key = plan
-                .options
-                .baseline_key
-                .clone()
-                .or_else(|| plan.attribution.interaction_id.clone())
-                .unwrap_or_else(|| {
-                    let m = plan
-                        .request
-                        .method_bytes()
-                        .map(|b| String::from_utf8_lossy(b).into_owned())
-                        .unwrap_or_else(|| "REQ".into());
-                    format!("{}:{}", m, plan.target.origin_url())
-                });
-            let expected_delay = plan.options.expected_delay;
-            let exclude_from_drift = plan.options.exclude_from_drift;
+            let baseline_key = baseline_key(&plan);
 
             // Execute on wire!
             *attempted = Some((plan.clone(), Some(Instant::now())));
@@ -583,10 +604,7 @@ impl ScanContext {
 
             match send_res {
                 Err(err) => {
-                    self.observe_auto_tune(None, None, true, None, exclude_from_drift)
-                        .await;
-                    let decision = self.inner.health.lock().await.record_transport_error();
-                    self.apply_health_decision(decision).await;
+                    self.unanswered(&err, &plan.options).await;
                     return Err(err);
                 }
                 Ok(mut rec) => {
@@ -640,101 +658,152 @@ impl ScanContext {
                     rec.sequence = self.inner.sequence.fetch_add(1, Ordering::Relaxed);
                     rec.applied_payloads = applied(payloads);
 
-                    // Evaluate inline TriggerRules (unified WASMS Criteria).
-                    if let Some(resp) = &rec.response {
-                        let empty_vars = BTreeMap::new();
-                        let eval_ctx = EvalContext {
-                            response: Some(resp),
-                            metrics: &rec.metrics,
-                            vars: &empty_vars,
-                        };
-                        for rule in &self.inner.triggers {
-                            if evaluate_all_criteria(&rule.criteria, &eval_ctx).unwrap_or(false) {
-                                self.inner.trigger_hits.fetch_add(1, Ordering::Relaxed);
-                                rec.trigger_hits.push(TriggerHit {
-                                    rule_id: rule.id.clone(),
-                                    action: format!("{:?}", rule.action),
-                                    detail: None,
-                                });
-                                self.inner
-                                    .emit(EngineEvent::TriggerMatched {
-                                        job_id: self.inner.job_id,
-                                        exchange_id: rec.exchange_id,
-                                        rule_id: rule.id.clone(),
-                                        action: rule.action,
-                                        ts: Utc::now(),
-                                    })
-                                    .await;
-                                match rule.action {
-                                    TriggerAction::TagOnly | TriggerAction::PinEvidence => {}
-                                    TriggerAction::Throttle => {
-                                        let _ = self
-                                            .inner
-                                            .rate_limiter
-                                            .throttle(
-                                                self.inner.safety_policy.throttle_backoff_factor,
-                                                self.inner.safety_policy.min_rps_floor,
-                                            )
-                                            .await;
-                                    }
-                                    TriggerAction::Pause => {
-                                        self.inner
-                                            .set_state(
-                                                JobState::Paused,
-                                                Some(PauseReason::safety(
-                                                    &rule.id,
-                                                    "inline trigger rule paused job",
-                                                )),
-                                            )
-                                            .await;
-                                    }
-                                    TriggerAction::Abort => {
-                                        self.inner.aborted.store(true, Ordering::SeqCst);
-                                        self.inner
-                                            .set_state(
-                                                JobState::Aborted,
-                                                Some(PauseReason::safety(
-                                                    &rule.id,
-                                                    "inline trigger rule aborted job",
-                                                )),
-                                            )
-                                            .await;
-                                    }
-                                }
-                            }
-                        }
-
-                        // Update Safe-Scan Health Monitor.
-                        let decision = self.inner.health.lock().await.record_response(
-                            &baseline_key,
-                            resp,
-                            &rec.metrics,
-                            expected_delay,
-                            exclude_from_drift,
-                        );
-                        self.apply_health_decision(decision).await;
-
-                        // Update optional closed-loop AutoTuneController.
-                        let retry_after = resp
-                            .headers
-                            .iter()
-                            .find(|h| h.name_eq_ignore_ascii_case(b"retry-after"))
-                            .and_then(|h| h.value_str_lossy().trim().parse::<u64>().ok())
-                            .map(Duration::from_secs);
-                        self.observe_auto_tune(
-                            rec.metrics.timings.ttfb,
-                            resp.status_code,
-                            false,
-                            retry_after,
-                            exclude_from_drift || expected_delay.is_some(),
-                        )
-                        .await;
-                    }
+                    let decision = self.judge(&mut rec, &plan, &baseline_key, false).await;
+                    self.apply_health_decision(decision).await;
 
                     return Ok(rec);
                 }
             }
         }
+    }
+
+    /// Evaluates the triggers of the job, and tells its safety and pacing controls about the answer. Every exchange with
+    /// a response comes through here once, whatever the workload. The caller applies the decision.
+    async fn judge(&self, rec: &mut ExchangeRecord, plan: &RequestPlan, baseline_key: &str, held_back: bool) -> HealthDecision {
+        let Some(response) = rec.response.take() else {
+            return HealthDecision::Continue;
+        };
+        let resp = &response;
+        let expected_delay = plan.options.expected_delay;
+        // A gate holds its requests back on purpose, so how long they take says nothing about the server.
+        let exclude_from_drift = plan.options.exclude_from_drift || held_back;
+        let empty_vars = BTreeMap::new();
+        let eval_ctx = EvalContext {
+            response: Some(resp),
+            metrics: &rec.metrics,
+            vars: &empty_vars,
+        };
+        for rule in &self.inner.triggers {
+            if evaluate_all_criteria(&rule.criteria, &eval_ctx).unwrap_or(false) {
+                self.inner.trigger_hits.fetch_add(1, Ordering::Relaxed);
+                rec.trigger_hits.push(TriggerHit {
+                    rule_id: rule.id.clone(),
+                    action: format!("{:?}", rule.action),
+                    detail: None,
+                });
+                self.inner
+                    .emit(EngineEvent::TriggerMatched {
+                        job_id: self.inner.job_id,
+                        exchange_id: rec.exchange_id,
+                        rule_id: rule.id.clone(),
+                        action: rule.action,
+                        ts: Utc::now(),
+                    })
+                    .await;
+                match rule.action {
+                    TriggerAction::TagOnly | TriggerAction::PinEvidence => {}
+                    TriggerAction::Throttle => {
+                        let _ = self
+                            .inner
+                            .rate_limiter
+                            .throttle(
+                                self.inner.safety_policy.throttle_backoff_factor,
+                                self.inner.safety_policy.min_rps_floor,
+                            )
+                            .await;
+                    }
+                    TriggerAction::Pause => {
+                        self.inner
+                            .set_state(
+                                JobState::Paused,
+                                Some(PauseReason::safety(
+                                    &rule.id,
+                                    "inline trigger rule paused job",
+                                )),
+                            )
+                            .await;
+                    }
+                    TriggerAction::Abort => {
+                        self.inner.aborted.store(true, Ordering::SeqCst);
+                        self.inner
+                            .set_state(
+                                JobState::Aborted,
+                                Some(PauseReason::safety(
+                                    &rule.id,
+                                    "inline trigger rule aborted job",
+                                )),
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+
+        // Update Safe-Scan Health Monitor.
+        let decision = self.inner.health.lock().await.record_response(
+            baseline_key,
+            resp,
+            &rec.metrics,
+            expected_delay,
+            exclude_from_drift,
+        );
+
+        // Update optional closed-loop AutoTuneController.
+        let retry_after = resp
+            .headers
+            .iter()
+            .find(|h| h.name_eq_ignore_ascii_case(b"retry-after"))
+            .and_then(|h| h.value_str_lossy().trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
+        self.observe_auto_tune(
+            rec.metrics.timings.ttfb,
+            resp.status_code,
+            false,
+            retry_after,
+            exclude_from_drift || expected_delay.is_some(),
+        )
+        .await;
+        rec.response = Some(response);
+        decision
+    }
+
+    /// Tells the safety and pacing controls that a request got no answer.
+    pub(crate) async fn unanswered(&self, err: &EngineError, options: &RequestOptions) {
+        if matches!(err, EngineError::ScopeBlocked { .. } | EngineError::SafetyClassExceeded { .. }) {
+            return;
+        }
+        self.observe_auto_tune(None, None, true, None, options.exclude_from_drift).await;
+        let decision = self.inner.health.lock().await.record_transport_error();
+        self.apply_health_decision(decision).await;
+    }
+
+    /// Says why if the job was cancelled, or if a trigger ended it. A paused job still goes on.
+    pub(crate) fn still_going(&self) -> Result<(), EngineError> {
+        if self.inner.cancelled.load(Ordering::SeqCst) {
+            return Err(EngineError::ConnectionClosed("job cancelled".into()));
+        }
+        if self.inner.aborted.load(Ordering::SeqCst) {
+            return Err(EngineError::ConnectionClosed("job aborted by safety/trigger".into()));
+        }
+        Ok(())
+    }
+
+    /// Keeps what went wrong in a run of a flow.
+    pub(crate) async fn note_run(&self, run_id: &str, payload_index: Option<u64>, ended: &FlowRun) {
+        let error = ended.steps.as_ref().err().map(ToString::to_string);
+        let teardown_error = ended.teardown.as_ref().err().map(ToString::to_string);
+        if error.is_some() {
+            self.inner.failed_runs.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut failures = self.inner.run_failures.lock().await;
+        if (error.is_some() || teardown_error.is_some()) && failures.len() < MOST_RUN_FAILURES {
+            failures.push(RunFailure { run_id: run_id.into(), payload_index, error, teardown_error });
+        }
+    }
+
+    /// A payload set of the job. Scripts read them one payload at a time, because a set can be longer than their memory.
+    pub fn payload_set(&self, name: &str) -> Option<&PayloadList> {
+        self.inner.payload_sets.get(name)
     }
 
     async fn observe_auto_tune(
@@ -788,12 +857,16 @@ impl ScanContext {
         Keep::whole(&self.inner.retention, options);
     }
 
-    /// `options` are the ones that the request came with.
-    pub async fn record_external_exchange(
-        &self,
-        mut rec: ExchangeRecord,
-        options: &RequestOptions,
-    ) -> Result<(), EngineError> {
+    /// Records an exchange that wasn't sent with `send`, and judges it like one that was.
+    pub async fn record_external_exchange(&self, mut rec: ExchangeRecord, plan: &RequestPlan) -> Result<(), EngineError> {
+        let decision = self.judge(&mut rec, plan, &baseline_key(plan), false).await;
+        self.record(rec, &plan.options).await?;
+        self.apply_health_decision(decision).await;
+        Ok(())
+    }
+
+    /// Counts and stores an exchange. `options` are the ones that the request came with.
+    async fn record(&self, mut rec: ExchangeRecord, options: &RequestOptions) -> Result<(), EngineError> {
         rec.job_id = Some(self.inner.job_id);
         rec.sequence = self.inner.sequence.fetch_add(1, Ordering::Relaxed);
         let counter = match &rec.error {
@@ -1022,11 +1095,85 @@ fn validate_job_spec(spec: &ScanJobSpec) -> Result<(), EngineError> {
 /// Builds the requests of a job without sending them, so that a client can check them first.
 pub(crate) async fn expand_job(spec: &ScanJobSpec, payload_store: &PayloadStore, limit: u64) -> Result<ExpandedJob, EngineError> {
     validate_job_spec(spec)?;
-    let payloads = resolve_payload_sets(spec, payload_store).await?;
+    let payloads = resolve_payload_sets(&spec.payload_sets, payload_store).await?;
     let expansion = Expansion::new(Arc::new(spec.clone()), payloads, limit).await?.ok_or_else(|| {
         EngineError::InvalidTarget("only requests and templates are known before the job runs".into())
     })?;
     expansion.written_out()
+}
+
+/// What every job is made of, whichever workload it has.
+fn set_up(
+    engine: &DefaultHttpEngine,
+    rate_budgets: RateBudgetManager,
+    config: ProgramJobConfig,
+    payload_sets: PayloadSets,
+    expansion: Option<&mut Expansion>,
+    sink: Arc<dyn ExchangeSink>,
+) -> Result<Arc<JobControlInner>, EngineError> {
+    for c in config.triggers.iter().flat_map(|t| &t.criteria) {
+        validate_criterion(c)?;
+    }
+    let guardrail = ScopeGuardrail::new(
+        &config.safety.scope_allowlist,
+        &config.safety.scope_excludes,
+        config.safety.max_safety_class,
+    )?;
+    // Also holds for what a job sends without asking here first, such as redirects and session checks.
+    let engine = engine.within(guardrail.clone()).with_defaults(&config.execution);
+    let (events_tx, _) = broadcast::channel(512);
+    let auto_tune_ctrl = config
+        .rate
+        .auto_tune
+        .as_ref()
+        .filter(|a| a.enabled)
+        .cloned()
+        .map(AutoTuneController::new);
+    let init_conc = auto_tune_ctrl
+        .as_ref()
+        .map(|a| a.current_concurrency())
+        .unwrap_or_else(|| config.rate.max_concurrency.max(1));
+    let (total, skipped_targets) = match expansion {
+        Some(e) => (Some(e.total), std::mem::take(&mut e.skipped_targets)),
+        None => (None, Vec::new()),
+    };
+
+    Ok(Arc::new(JobControlInner {
+        job_id: config.job_id.unwrap_or_default(),
+        name: config.name,
+        engine,
+        sink,
+        events_tx,
+        rate_limiter: JobRateLimiter::new(config.rate),
+        concurrency_gate: DynamicConcurrencyGate::new(init_conc),
+        auto_tune: Mutex::new(auto_tune_ctrl),
+        rate_budgets,
+        slots: SessionSlotManager::new(config.session_slots),
+        health: Mutex::new(HealthMonitor::new(config.safety.clone())),
+        guardrail,
+        triggers: config.triggers,
+        payload_sets,
+        default_derived: config.execution.default_derived_fields,
+        safety_policy: config.safety,
+        retention: config.retention,
+        state: Mutex::new((JobState::Running, None)),
+        pause_notify: Notify::new(),
+        cancelled: AtomicBool::new(false),
+        aborted: AtomicBool::new(false),
+        completed: AtomicU64::new(0),
+        total,
+        failed: AtomicU64::new(0),
+        blocked: AtomicU64::new(0),
+        skipped_targets,
+        failed_runs: AtomicU64::new(0),
+        run_failures: Mutex::new(Vec::new()),
+        error: Mutex::new(None),
+        trigger_hits: AtomicU64::new(0),
+        sequence: AtomicU64::new(0),
+        done: watch::Sender::new(false),
+        job_vars: Mutex::new(BTreeMap::new()),
+        named_gates: Mutex::new(HashMap::new()),
+    }))
 }
 
 /// Spawn a declarative `ScanJobSpec` asynchronously and return its `JobHandle`.
@@ -1038,68 +1185,28 @@ pub async fn spawn_scan_job(
     sink: Arc<dyn ExchangeSink>,
 ) -> Result<JobHandle, EngineError> {
     validate_job_spec(&spec)?;
-    let resolved_payloads = resolve_payload_sets(&spec, &payload_store).await?;
-
-    let guardrail = ScopeGuardrail::new(
-        &spec.safety.scope_allowlist,
-        &spec.safety.scope_excludes,
-        spec.safety.max_safety_class,
-    )?;
-    // Also holds for what a job sends without asking here first, such as redirects and session checks.
-    let engine = engine.within(guardrail.clone()).with_defaults(&spec.execution);
+    let payload_sets = resolve_payload_sets(&spec.payload_sets, &payload_store).await?;
+    if let WorkloadSpec::Flow(FlowSpec { iterate_payloads: Some(i), .. }) = &spec.workload {
+        if !payload_sets.contains_key(&i.payload_set_ref) {
+            return Err(EngineError::InvalidTarget(format!("flow payload_set_ref '{}' not found", i.payload_set_ref)));
+        }
+    }
 
     // Checked before the job starts, so that a template which can't be filled is refused here.
     let spec = Arc::new(spec);
-    let mut expansion = Expansion::new(spec.clone(), resolved_payloads.clone(), engine.max_job_requests()).await?;
-
-    let job_id = spec.job_id.unwrap_or_default();
-    let (events_tx, _) = broadcast::channel(512);
-
-    let auto_tune_ctrl = spec
-        .rate
-        .auto_tune
-        .as_ref()
-        .filter(|a| a.enabled)
-        .cloned()
-        .map(AutoTuneController::new);
-    let init_conc = auto_tune_ctrl
-        .as_ref()
-        .map(|a| a.current_concurrency())
-        .unwrap_or_else(|| spec.rate.max_concurrency.max(1));
-
-    let inner = Arc::new(JobControlInner {
-        job_id,
+    let mut expansion = Expansion::new(spec.clone(), payload_sets.clone(), engine.max_job_requests()).await?;
+    let config = ProgramJobConfig {
+        job_id: spec.job_id,
         name: spec.name.clone(),
-        engine,
-        sink: sink.clone(),
-        events_tx,
-        rate_limiter: JobRateLimiter::new(spec.rate.clone()),
-        concurrency_gate: DynamicConcurrencyGate::new(init_conc),
-        auto_tune: Mutex::new(auto_tune_ctrl),
-        rate_budgets,
-        slots: SessionSlotManager::new(spec.session_slots.clone()),
-        health: Mutex::new(HealthMonitor::new(spec.safety.clone())),
-        guardrail,
-        triggers: spec.triggers.clone(),
-        default_derived: spec.execution.default_derived_fields.clone(),
-        safety_policy: spec.safety.clone(),
+        rate: spec.rate.clone(),
+        safety: spec.safety.clone(),
+        session_slots: spec.session_slots.clone(),
+        execution: spec.execution.clone(),
         retention: spec.retention.clone(),
-        state: Mutex::new((JobState::Running, None)),
-        pause_notify: Notify::new(),
-        cancelled: AtomicBool::new(false),
-        aborted: AtomicBool::new(false),
-        completed: AtomicU64::new(0),
-        total: expansion.as_ref().map(|e| e.total),
-        failed: AtomicU64::new(0),
-        blocked: AtomicU64::new(0),
-        skipped_targets: expansion.as_mut().map(|e| std::mem::take(&mut e.skipped_targets)).unwrap_or_default(),
-        error: Mutex::new(None),
-        trigger_hits: AtomicU64::new(0),
-        sequence: AtomicU64::new(0),
-        done: watch::Sender::new(false),
-        job_vars: Mutex::new(BTreeMap::new()),
-        named_gates: Mutex::new(HashMap::new()),
-    });
+        triggers: spec.triggers.clone(),
+        payload_sets: BTreeMap::new(),
+    };
+    let inner = set_up(&engine, rate_budgets, config, payload_sets.clone(), expansion.as_mut(), sink)?;
 
     let ctx = ScanContext {
         inner: inner.clone(),
@@ -1143,7 +1250,8 @@ pub async fn spawn_scan_job(
                                 &BTreeMap::new(),
                                 false,
                             )
-                            .await?;
+                            .await
+                            .steps?;
                         }
                         let mut prepared_items = Vec::with_capacity(items.len());
                         for item in items {
@@ -1165,13 +1273,14 @@ pub async fn spawn_scan_job(
                                 &BTreeMap::new(),
                                 false,
                             )
-                            .await?;
+                            .await
+                            .steps?;
                         }
                     }
                     Ok(())
                 }
                 WorkloadSpec::Flow(flow_spec) => {
-                    execute_flow_spec(&ctx, flow_spec, &resolved_payloads).await
+                    execute_flow_spec(&ctx, flow_spec, &payload_sets).await
                 }
                 WorkloadSpec::Script(_) => Err(EngineError::UnsupportedProtocol(
                     "WorkloadSpec::Script must be compiled with `engine-script` (LuauRuntime) and run via `start_program`".into(),
@@ -1195,6 +1304,9 @@ pub struct ProgramJobConfig {
     pub session_slots: Vec<engine_core::SessionSlotSpec>,
     pub execution: ExecutionPolicy,
     pub retention: RetentionPolicy,
+    pub triggers: Vec<TriggerRule>,
+    /// A script reads them with `ctx:payload(name, index)`.
+    pub payload_sets: BTreeMap<String, PayloadSource>,
 }
 
 impl ProgramJobConfig {
@@ -1207,6 +1319,8 @@ impl ProgramJobConfig {
             session_slots: Vec::new(),
             execution: ExecutionPolicy::default(),
             retention: RetentionPolicy::default(),
+            triggers: Vec::new(),
+            payload_sets: BTreeMap::new(),
         }
     }
 
@@ -1239,69 +1353,32 @@ impl ProgramJobConfig {
         self.retention = retention;
         self
     }
+
+    pub fn with_triggers(mut self, triggers: Vec<TriggerRule>) -> Self {
+        self.triggers = triggers;
+        self
+    }
+
+    pub fn with_payload_sets(mut self, payload_sets: BTreeMap<String, PayloadSource>) -> Self {
+        self.payload_sets = payload_sets;
+        self
+    }
 }
 
 /// Spawn a native Rust `ScanProgram` inside a managed `ScanContext`.
 pub async fn spawn_scan_program(
     engine: DefaultHttpEngine,
     rate_budgets: RateBudgetManager,
+    payload_store: PayloadStore,
     config: ProgramJobConfig,
     program: Arc<dyn ScanProgram>,
     sink: Arc<dyn ExchangeSink>,
 ) -> Result<JobHandle, EngineError> {
-    let guardrail = ScopeGuardrail::new(
-        &config.safety.scope_allowlist,
-        &config.safety.scope_excludes,
-        config.safety.max_safety_class,
-    )?;
-    let engine = engine.within(guardrail.clone()).with_defaults(&config.execution);
-    let job_id = config.job_id.unwrap_or_default();
-    let (events_tx, _) = broadcast::channel(512);
-    let auto_tune_ctrl = config
-        .rate
-        .auto_tune
-        .as_ref()
-        .filter(|a| a.enabled)
-        .cloned()
-        .map(AutoTuneController::new);
-    let init_conc = auto_tune_ctrl
-        .as_ref()
-        .map(|a| a.current_concurrency())
-        .unwrap_or_else(|| config.rate.max_concurrency.max(1));
-
-    let inner = Arc::new(JobControlInner {
-        job_id,
-        name: config.name,
-        engine,
-        sink,
-        events_tx,
-        rate_limiter: JobRateLimiter::new(config.rate),
-        concurrency_gate: DynamicConcurrencyGate::new(init_conc),
-        auto_tune: Mutex::new(auto_tune_ctrl),
-        rate_budgets,
-        slots: SessionSlotManager::new(config.session_slots),
-        health: Mutex::new(HealthMonitor::new(config.safety.clone())),
-        guardrail,
-        triggers: Vec::new(),
-        default_derived: config.execution.default_derived_fields,
-        safety_policy: config.safety,
-        retention: config.retention,
-        state: Mutex::new((JobState::Running, None)),
-        pause_notify: Notify::new(),
-        cancelled: AtomicBool::new(false),
-        aborted: AtomicBool::new(false),
-        completed: AtomicU64::new(0),
-        total: None,
-        failed: AtomicU64::new(0),
-        blocked: AtomicU64::new(0),
-        skipped_targets: Vec::new(),
-        error: Mutex::new(None),
-        trigger_hits: AtomicU64::new(0),
-        sequence: AtomicU64::new(0),
-        done: watch::Sender::new(false),
-        job_vars: Mutex::new(BTreeMap::new()),
-        named_gates: Mutex::new(HashMap::new()),
-    });
+    for c in config.session_slots.iter().flat_map(|s| s.suspect_expired.iter().chain(s.verify_session.iter().flat_map(|v| &v.valid_criteria))) {
+        validate_criterion(c)?;
+    }
+    let payload_sets = resolve_payload_sets(&config.payload_sets, &payload_store).await?;
+    let inner = set_up(&engine, rate_budgets, config, payload_sets, None, sink)?;
 
     let ctx = ScanContext {
         inner: inner.clone(),

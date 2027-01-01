@@ -189,7 +189,7 @@ pub enum LocatorStep {
     CookieValue { name: String },
     JsonPointer(String),                      // e.g. "/items/0/sku"
     FormField { name: String },
-    MultipartField { name: String },
+    MultipartField { name: String, part: MultipartTarget, occurrence: Option<usize> }, // value, filename, content_type or name
     /// Protocol-specific structured locators (SOAP/XML & GraphQL).
     XmlElementPath(String),                   // e.g. "soap-body/GetInvoice/invoiceNumber" or "soap-header/Auth/Token"
     GraphQlVariable(String),                  // Variable inside GraphQL JSON `variables`

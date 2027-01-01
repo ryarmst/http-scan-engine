@@ -260,6 +260,13 @@ fn json_val_to_string(val: &JsonValue) -> String {
     }
 }
 
+/// How a run ended. A teardown that failed doesn't hide why the steps did.
+#[derive(Debug)]
+pub struct FlowRun {
+    pub steps: Result<RunOutcome, EngineError>,
+    pub teardown: Result<(), EngineError>,
+}
+
 /// Execute a single run of `steps` (followed by guaranteed `teardown`), sharing `run_vars`
 /// and optional per-run cookies / pinned connections.
 #[allow(clippy::too_many_arguments)]
@@ -273,7 +280,7 @@ pub async fn execute_flow_steps(
     payload_vars: &BTreeMap<String, String>,
     initial_vars: &BTreeMap<String, String>,
     is_baseline: bool,
-) -> Result<RunOutcome, EngineError> {
+) -> FlowRun {
     let mut run_vars: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in initial_vars {
         run_vars.insert(format!("run.{k}"), v.clone());
@@ -285,7 +292,7 @@ pub async fn execute_flow_steps(
     let mut run_cookies: BTreeMap<String, String> = BTreeMap::new();
     let mut pinned: HashMap<String, Box<dyn PinnedConnection>> = HashMap::new();
 
-    let main_res = run_step_list(
+    let steps_ended = run_step_list(
         ctx,
         steps,
         cookie_mode,
@@ -299,8 +306,9 @@ pub async fn execute_flow_steps(
     .await;
 
     // Guaranteed teardown execution (even if main steps ended early or errored).
+    let mut torn_down = Ok(());
     if !teardown.is_empty() {
-        let _ = run_step_list(
+        torn_down = run_step_list(
             ctx,
             teardown,
             cookie_mode,
@@ -311,10 +319,11 @@ pub async fn execute_flow_steps(
             &mut run_cookies,
             &mut pinned,
         )
-        .await;
+        .await
+        .map(|_| ());
     }
 
-    main_res
+    FlowRun { steps: steps_ended, teardown: torn_down }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -440,6 +449,7 @@ async fn run_step_list(
                             Err(err) => {
                                 let took = started.elapsed();
                                 ctx.record_failure(&req_plan, Vec::new(), &err, took).await?;
+                                ctx.unanswered(&err, &req_plan.options).await;
                                 return Err(err);
                             }
                         };
@@ -457,10 +467,11 @@ async fn run_step_list(
                         Err(err) => {
                             let took = started.elapsed();
                             ctx.record_failure(&req_plan, Vec::new(), &err, took).await?;
+                            ctx.unanswered(&err, &req_plan.options).await;
                             return Err(err);
                         }
                     };
-                    ctx.record_external_exchange(r.clone(), &req_plan.options).await?;
+                    ctx.record_external_exchange(r.clone(), &req_plan).await?;
                     r
                 } else {
                     ctx.send_with_run_vars(req_plan, run_vars).await?
@@ -631,69 +642,67 @@ async fn store_scoped_var(
 }
 
 /// Public helper to execute a `FlowSpec` (single run or iterated over payloads + optional baseline).
+///
+/// With payloads, a run that fails ends only itself. The others go on, unless the job is stopped. Such a run is not
+/// repeated, because nobody knows what its last request did. The job fails if every run did.
 pub async fn execute_flow_spec(
     ctx: &ScanContext,
     spec: &FlowSpec,
     payload_sets: &BTreeMap<String, PayloadList>,
 ) -> Result<(), EngineError> {
-    if let Some(base_pol) = &spec.baseline {
-        for b in 0..base_pol.initial_samples {
-            let run_id = format!("baseline-{b}");
-            let _ = execute_flow_steps(
-                ctx,
-                &spec.steps,
-                &spec.teardown,
-                spec.cookie_jar,
-                spec.max_steps_per_run,
-                &run_id,
-                &BTreeMap::new(),
-                &spec.initial_vars,
-                true,
-            )
-            .await?;
-        }
-    }
-
-    if let Some(iter_spec) = &spec.iterate_payloads {
-        let payloads = payload_sets
-            .get(&iter_spec.payload_set_ref)
-            .ok_or_else(|| {
-                EngineError::InvalidTarget(format!(
-                    "flow payload_set_ref '{}' not found",
-                    iter_spec.payload_set_ref
-                ))
-            })?;
-        for i in 0..payloads.len() {
-            ctx.checkpoint().await?;
-            let mut pvars = BTreeMap::new();
-            pvars.insert(iter_spec.var_name.clone(), payloads.get(i));
-            let run_id = format!("iter-{i}");
-            let _ = execute_flow_steps(
-                ctx,
-                &spec.steps,
-                &spec.teardown,
-                spec.cookie_jar,
-                spec.max_steps_per_run,
-                &run_id,
-                &pvars,
-                &spec.initial_vars,
-                false,
-            )
-            .await?;
-        }
-    } else {
-        let _ = execute_flow_steps(
+    let run = |run_id: String, payload: BTreeMap<String, String>, baseline: bool| async move {
+        execute_flow_steps(
             ctx,
             &spec.steps,
             &spec.teardown,
             spec.cookie_jar,
             spec.max_steps_per_run,
-            "run-0",
-            &BTreeMap::new(),
+            &run_id,
+            &payload,
             &spec.initial_vars,
-            false,
+            baseline,
         )
-        .await?;
+        .await
+    };
+    if let Some(base_pol) = &spec.baseline {
+        for b in 0..base_pol.initial_samples {
+            let run_id = format!("baseline-{b}");
+            let ended = run(run_id.clone(), BTreeMap::new(), true).await;
+            ctx.note_run(&run_id, None, &ended).await;
+            ended.steps?;
+        }
     }
-    Ok(())
+
+    let Some(iter_spec) = &spec.iterate_payloads else {
+        let ended = run("run-0".into(), BTreeMap::new(), false).await;
+        ctx.note_run("run-0", None, &ended).await;
+        return ended.steps.map(|_| ());
+    };
+    let payloads = payload_sets
+        .get(&iter_spec.payload_set_ref)
+        .ok_or_else(|| {
+            EngineError::InvalidTarget(format!(
+                "flow payload_set_ref '{}' not found",
+                iter_spec.payload_set_ref
+            ))
+        })?;
+    let mut failed = 0;
+    let mut first = None;
+    for i in 0..payloads.len() {
+        ctx.checkpoint().await?;
+        let run_id = format!("iter-{i}");
+        let payload = BTreeMap::from([(iter_spec.var_name.clone(), payloads.get(i))]);
+        let ended = run(run_id.clone(), payload, false).await;
+        // What a cancelled job leaves behind isn't the payload's fault.
+        ctx.still_going()?;
+        ctx.note_run(&run_id, Some(i), &ended).await;
+        if let Err(e) = ended.steps {
+            failed += 1;
+            first.get_or_insert(e);
+        }
+    }
+    match first {
+        Some(e) if failed == payloads.len() => Err(EngineError::Batch(format!("all {failed} runs failed, the first with: {e}"))),
+        _ => Ok(()),
+    }
 }

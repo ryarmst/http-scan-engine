@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use base64::Engine as _;
 use bytes::Bytes;
-use engine_client::{ScanContext, ScanProgram};
+use engine_client::{PayloadList, ScanContext, ScanProgram};
 use engine_core::{
     eval_simple_xpath, extract_jsonpath, EngineError, ExchangeId, ExchangeRecord,
     ProtocolPreference, RequestPlan, ScriptLanguage, ScriptSpec, SyncStrategy, Target, WireRequest,
@@ -220,6 +220,12 @@ struct LuaScanContext {
     ctx: ScanContext,
 }
 
+impl LuaScanContext {
+    fn payload_set(&self, name: &str) -> mlua::Result<&PayloadList> {
+        self.ctx.payload_set(name).ok_or_else(|| mlua::Error::RuntimeError(format!("the job has no payload set '{name}'")))
+    }
+}
+
 impl UserData for LuaScanContext {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_async_method("send", |lua, this, req: LuaRequest| async move {
@@ -289,6 +295,13 @@ impl UserData for LuaScanContext {
             let snap = this.ctx.vars_snapshot().await;
             Ok(snap.get(&format!("job.{key}")).cloned())
         });
+
+        // One payload at a time, counted from 1 like everything in Luau. `nil` after the last one.
+        methods.add_method("payload", |_lua, this, (name, index): (String, u64)| {
+            let set = this.payload_set(&name)?;
+            Ok((1..=set.len()).contains(&index).then(|| set.get(index - 1)))
+        });
+        methods.add_method("payload_count", |_lua, this, name: String| Ok(this.payload_set(&name)?.len()));
 
         methods.add_async_method("sleep_ms", |_lua, this, ms: u64| async move {
             this.ctx

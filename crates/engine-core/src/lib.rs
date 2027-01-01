@@ -7,6 +7,7 @@ pub mod error;
 pub mod insertion;
 pub mod job;
 pub mod metrics;
+pub mod multipart;
 pub mod options;
 pub mod types;
 pub mod wire;
@@ -22,7 +23,7 @@ pub use job::{
     HealthSnapshot, JobSnapshot, JobState, JobSummary, LatencyDriftRule, LatencyStat, MetricField,
     PayloadIterationSpec, PayloadSource, PauseReason, RateBudget, RateBudgetKey, RatePolicy,
     RunOutcome, SafetyPolicy, ScanJobSpec, ScriptLanguage, ScriptLimits, ScriptSpec,
-    SessionPlacement, SessionSlotSpec, SessionSlotState, SessionSlotUpdate, SessionVerifyCheck, SkippedTarget, SlotCookie,
+    SessionPlacement, SessionSlotSpec, SessionSlotState, SessionSlotUpdate, SessionVerifyCheck, RunFailure, SkippedTarget, SlotCookie,
     SlotConnectionAffinity, StepAction, StepBinding, TemplateTarget, TemplatedStepRequest,
     TransitionAction, TransitionRule, TriggerAction, TriggerRule, ValueTransform, VarScope,
     WorkloadSpec, SCAN_IR_VERSION,
@@ -32,6 +33,7 @@ pub use derived::{
     apply_derived_fields, DerivedField, DerivedFunction, DigestFormat, MaterializeContext,
 };
 pub use error::{EngineError, ExchangeError};
+pub use multipart::MultipartTarget;
 pub use insertion::{
     apply_encodings, EncodingStep, InsertionOp, InsertionPoint, JsonValueMode, JwtPart,
     LayerCodec, LocatorScope, LocatorStep,

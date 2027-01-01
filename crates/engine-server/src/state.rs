@@ -305,7 +305,9 @@ impl ServerState {
                     .with_safety(spec.safety)
                     .with_session_slots(spec.session_slots)
                     .with_execution(spec.execution)
-                    .with_retention(spec.retention);
+                    .with_retention(spec.retention)
+                    .with_triggers(spec.triggers)
+                    .with_payload_sets(spec.payload_sets);
                 self.engine.start_program(cfg, program, fanout).await?
             }
             _ => self.engine.start_job(spec, fanout).await?,

@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use engine_client::{HttpEngine, HttpEngineBuilder, MemorySink, ProgramJobConfig};
-use engine_core::{JobState, SafetyPolicy, ScriptLanguage, ScriptLimits, ScriptSpec};
+use engine_core::{Criterion, JobState, PayloadSource, SafetyPolicy, ScriptLanguage, ScriptLimits, ScriptSpec, TriggerAction, TriggerRule};
 use engine_script::{LuauRuntime, ScriptRuntime};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -251,4 +252,36 @@ async fn a_script_uses_the_proxy_of_its_job() {
     let _ = handle.wait().await;
     let sent = sink.records_snapshot();
     assert!(!sent.is_empty() && sent.iter().all(|r| r.response.is_none()));
+}
+
+#[tokio::test]
+async fn luau_scripts_get_the_payloads_and_triggers_of_their_job() {
+    let base_url = format!("http://127.0.0.1:{}", spawn_echo_server().await.port());
+    let source = r#"
+function run(ctx, args)
+    assert(ctx:payload_count("words") == 2)
+    assert(ctx:payload("words", 0) == nil and ctx:payload("words", 3) == nil)
+    assert(ctx:payload("numbers", 3) == "30")
+    assert(not pcall(function() return ctx:payload("other", 1) end))
+    for i = 1, ctx:payload_count("words") do
+        assert(ctx:send(http.get(args.base_url .. "/init?q=" .. ctx:payload("words", i))).status_code == 200)
+        ctx:queue(http.get(args.base_url .. "/init"), "g")
+    end
+    ctx:open_gate("g", { strategy = "concurrent" })
+end
+"#;
+    let program = LuauRuntime::new()
+        .compile(ScriptSpec { language: ScriptLanguage::Luau, source: source.into(), args: json!({ "base_url": base_url }), limits: ScriptLimits::default() })
+        .unwrap();
+    let ok = serde_json::from_value::<Criterion>(serde_json::json!({ "condition": "$statusCode == 200" })).unwrap();
+    let config = ProgramJobConfig::new("payloads")
+        .with_safety(SafetyPolicy::disabled())
+        .with_triggers(vec![TriggerRule { id: "ok".into(), criteria: vec![ok], action: TriggerAction::TagOnly }])
+        .with_payload_sets(BTreeMap::from([
+            ("words".to_string(), PayloadSource::Inline { items: vec!["a".into(), "b".into()], sha256: None }),
+            ("numbers".to_string(), PayloadSource::IntRange { start: 10, end: 50, step: 10 }),
+        ]));
+    let handle = HttpEngineBuilder::new().build().unwrap().start_program(config, program, Arc::new(MemorySink::new())).await.unwrap();
+    let summary = handle.wait().await.unwrap();
+    assert_eq!((summary.completed, summary.trigger_hits), (4, 4));
 }

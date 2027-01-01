@@ -47,7 +47,7 @@ To prevent false auth-expiry pauses (for example, an expected `403 Forbidden` du
 | `http` | `http.get(url)`, `http.post(url, body)`, `http.request(method, url)` returning fluent builders (`:header(k, v)`, `:body(s)`, `:protocol("h2")`, `:slot("alice")`) |
 | `extract` | `extract.regex(text, pattern, group?)`, `extract.jsonpath(json_str, expr)`, `extract.xpath(xml_str, expr)` |
 | `crypto` | `crypto.sha256_hex(data)`, `crypto.hmac_sha256_hex(key, msg)`, `crypto.base64_encode(s)`, `crypto.base64_decode(s)`, `crypto.uuid()`, `crypto.ulid()` |
-| `ctx` | `ctx:send(req)`, `ctx:queue(gate_name, req)`, `ctx:open_gate(gate_name, strategy?)`, `ctx:tag(exchange_id, label, pin?)`, `ctx:set_var(k, v)`, `ctx:log(msg)` |
+| `ctx` | `ctx:send(req)`, `ctx:queue(gate_name, req)`, `ctx:open_gate(gate_name, strategy?)`, `ctx:tag(exchange_id, label, pin?)`, `ctx:set_var(k, v)`, `ctx:payload(set, index)`, `ctx:payload_count(set)`, `ctx:log(msg)` |
 
 ### Example Luau Script
 

@@ -985,6 +985,8 @@ impl SqliteSink {
                 total: known.as_ref().and_then(|k| k.total),
                 failed: all - completed - blocked,
                 blocked,
+                failed_runs: known.as_ref().map_or(0, |k| k.failed_runs),
+                run_failures: known.as_ref().map(|k| k.run_failures.clone()).unwrap_or_default(),
                 skipped_targets: known.map(|k| k.skipped_targets).unwrap_or_default(),
                 trigger_hits,
                 paused_slots: Vec::new(),

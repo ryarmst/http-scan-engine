@@ -27,6 +27,19 @@ pub enum HealthDecision {
     },
 }
 
+impl HealthDecision {
+    /// The one that holds the job back more.
+    pub(crate) fn or_worse(self, other: Self) -> Self {
+        let weight = |d: &Self| match d {
+            Self::Continue => (0, Duration::ZERO),
+            Self::Throttle { .. } => (1, Duration::ZERO),
+            Self::Cooldown { duration, .. } => (2, *duration),
+            Self::Pause { .. } => (3, Duration::ZERO),
+        };
+        if weight(&other) > weight(&self) { other } else { self }
+    }
+}
+
 struct EndpointLatencyTracker {
     calibration: Vec<f64>,
     baseline_p50_ms: Option<f64>,
