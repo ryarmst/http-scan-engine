@@ -944,9 +944,30 @@ pub struct JobSnapshot {
     pub blocked: u64,
     #[serde(default)]
     pub skipped_targets: Vec<SkippedTarget>,
+    /// How many runs of a flow failed, such as the run of one payload.
+    #[serde(default)]
+    pub failed_runs: u64,
+    /// The first 100 of them, and runs whose teardown failed.
+    #[serde(default)]
+    pub run_failures: Vec<RunFailure>,
     pub trigger_hits: u64,
     pub paused_slots: Vec<String>,
     pub health: HealthSnapshot,
+}
+
+/// One run of a flow that didn't go as planned.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunFailure {
+    /// As in the `attribution` of its requests.
+    pub run_id: String,
+    /// Position in the payload set, if the flow repeats its steps for each payload.
+    #[serde(default)]
+    pub payload_index: Option<u64>,
+    /// Why its steps ended early. Missing if only the teardown failed.
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub teardown_error: Option<String>,
 }
 
 /// A target of a `multi_templated` job that was left out, because its payloads can't be inserted.

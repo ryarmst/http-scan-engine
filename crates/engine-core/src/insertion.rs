@@ -4,6 +4,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
+use crate::multipart::{boundary_of, change_part, MultipartTarget};
 use crate::wire::serde_bytes_flex;
 use crate::{EngineError, RawHeader, WireRequest};
 
@@ -107,7 +108,15 @@ pub enum LocatorStep {
     CookieValue { name: String },
     JsonPointer { pointer: String },
     FormField { name: String },
-    MultipartField { name: String },
+    /// A part of a `multipart/form-data` body, by the name of its field.
+    MultipartField {
+        name: String,
+        #[serde(default)]
+        part: MultipartTarget,
+        /// Which one, if several parts have this name. The first is 0.
+        #[serde(default)]
+        occurrence: Option<usize>,
+    },
     XmlElementPath { path: String },
     GraphQlVariable { name: String },
     GraphQlInlineArg { path: String },
@@ -1031,10 +1040,22 @@ fn apply_single_insertion(
                         body = Bytes::from(mutate_gql(&raw)?);
                     }
                 }
-                LocatorStep::MultipartField { .. } => {
-                    return Err(EngineError::Insertion(
-                        "MultipartField locator is not yet implemented".into(),
-                    ));
+                LocatorStep::MultipartField { name, part, occurrence } => {
+                    let boundary = headers
+                        .iter()
+                        .find(|h| h.name_eq_ignore_ascii_case(b"content-type"))
+                        .and_then(|h| boundary_of(&h.value))
+                        .ok_or_else(|| {
+                            EngineError::Insertion("the request has no multipart Content-Type with a boundary".into())
+                        })?;
+                    let plain = rest.is_empty();
+                    let copy = plain && ip.operation == InsertionOp::Duplicate;
+                    let part = match ip.operation {
+                        InsertionOp::InjectName if plain => MultipartTarget::Name,
+                        _ => *part,
+                    };
+                    let change = |old: &[u8]| transform_nested(old, rest, payload, ip.operation);
+                    body = change_part(&body, &boundary, name, occurrence.unwrap_or(0), part, copy, &change)?;
                 }
             }
 

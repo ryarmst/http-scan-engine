@@ -59,9 +59,9 @@ impl PayloadList {
 
 pub(crate) type PayloadSets = BTreeMap<String, PayloadList>;
 
-pub(crate) async fn resolve_payload_sets(spec: &ScanJobSpec, store: &PayloadStore) -> Result<PayloadSets, EngineError> {
+pub(crate) async fn resolve_payload_sets(sets: &BTreeMap<String, PayloadSource>, store: &PayloadStore) -> Result<PayloadSets, EngineError> {
     let mut out = BTreeMap::new();
-    for (name, src) in &spec.payload_sets {
+    for (name, src) in sets {
         let list = match src {
             PayloadSource::Inline { items, .. } => PayloadList::Items(Arc::new(items.clone())),
             PayloadSource::ContentAddressed { sha256 } => PayloadList::Items(store.get(sha256).await.ok_or_else(|| {

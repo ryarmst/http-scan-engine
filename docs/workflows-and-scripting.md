@@ -111,7 +111,8 @@ pub struct FlowSpec {
     pub initial_vars: BTreeMap<String, String>,
     pub cookie_jar: CookieJarMode,         // None | PerRun | UseSessionSlot (default)
     /// Optional payload source to run this entire flow once per payload tuple
-    /// (e.g., fresh CSRF fetch + submission + cleanup per payload).
+    /// (e.g., fresh CSRF fetch + submission + cleanup per payload). A payload that fails ends only its own run.
+    /// `JobSnapshot.failed_runs` counts those, and `run_failures` has the payload, the error and that of the teardown.
     pub iterate_payloads: Option<PayloadIterationSpec>,
     /// Optional unmodified baseline control runs (tagged `attribution.is_baseline = true`).
     pub baseline: Option<BaselinePolicy>,

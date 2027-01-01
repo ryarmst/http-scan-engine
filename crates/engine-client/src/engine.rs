@@ -836,6 +836,7 @@ impl HttpEngine for DefaultHttpEngine {
         spawn_scan_program(
             self.clone(),
             self.inner.rate_budgets.clone(),
+            self.inner.payload_store.clone(),
             config,
             program,
             sink,
