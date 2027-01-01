@@ -1,12 +1,35 @@
 //! Unified WASMS Criterion validator and evaluator (`simple`, `regex`, `jsonpath`, `xpath`).
 //! Unsupported or malformed expressions fail fast at validation time rather than silently dropping.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use regex::Regex;
 use serde_json::Value as JsonValue;
 
 use crate::{Criterion, CriterionKind, EngineError, ExchangeMetrics, WireResponse};
+
+/// How many compiled patterns are kept. A job has a few, so this is only a limit for a daemon that runs for long.
+const MOST_COMPILED: usize = 1024;
+
+/// The compiled pattern. Compiling takes hundreds of times longer than matching, and the patterns of a job are
+/// matched against every response, so each is compiled once and kept. It is shared and not cloned, because a clone
+/// of a `Regex` starts with empty scratch memory and fills it again at its first match.
+pub fn compiled_regex(pattern: &str) -> Result<Arc<Regex>, regex::Error> {
+    static COMPILED: OnceLock<RwLock<HashMap<String, Arc<Regex>>>> = OnceLock::new();
+    let compiled = COMPILED.get_or_init(Default::default);
+    if let Some(re) = compiled.read().ok().and_then(|c| c.get(pattern).cloned()) {
+        return Ok(re);
+    }
+    let re = Arc::new(Regex::new(pattern)?);
+    if let Ok(mut c) = compiled.write() {
+        if c.len() >= MOST_COMPILED {
+            c.clear();
+        }
+        c.insert(pattern.to_string(), re.clone());
+    }
+    Ok(re)
+}
 
 /// Evaluation context passed to `evaluate_criterion`.
 pub struct EvalContext<'a> {
@@ -89,7 +112,7 @@ pub fn evaluate_criterion(c: &Criterion, ctx: &EvalContext<'_>) -> Result<bool, 
             Ok(eval_simple(&expr, ctx))
         }
         CriterionKind::Regex => {
-            let re = Regex::new(cond)
+            let re = compiled_regex(cond)
                 .map_err(|e| EngineError::Parse(format!("invalid regex '{cond}': {e}")))?;
             let target = resolve_context_string(c.context.as_deref().unwrap_or("$response.body"), ctx);
             Ok(re.is_match(&target))

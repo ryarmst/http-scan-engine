@@ -21,6 +21,15 @@
 
 All requests follow standard JSON-RPC 2.0 (`{ "jsonrpc": "2.0", "id": 1, "method": "...", "params": { ... } }`).
 
+Every answer is a JSON-RPC one, also if the HTTP status is not 200. A request that can't be read is answered with `"id": null`:
+
+| HTTP status | `error.code` | When |
+| :--- | :--- | :--- |
+| 401 | `-32001` | The bearer token is missing or wrong. Nothing else about the request is checked. |
+| 413 | `-32600` | The request is larger than `HTTP_ENGINE_MAX_REQUEST_BYTES`. |
+| 400 | `-32700` | The body is not JSON. |
+| 400 | `-32600` | The body is JSON, but not a JSON-RPC request. |
+
 ### 2.1 Single Request & Synchronized Batch Execution
 
 | Method | Parameters | Returns | Notes |
@@ -203,4 +212,12 @@ One message for each exchange, for clients that subscribe to the `exchanges` cha
     "trigger_hits": ["server-error"]
   }
 }
+```
+
+#### E. Dropped Messages (`lagged`)
+
+The daemon holds about 1,000 messages for a client that reads slower than they come, and drops the oldest after that. The client is told how many it missed, and goes on getting the later ones. The results are all in the database, so read `results.query` for what was missed.
+
+```jsonc
+{ "type": "lagged", "missed": 3977 }
 ```

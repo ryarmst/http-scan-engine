@@ -57,6 +57,10 @@ fn main() {
             cfg.max_job_requests = max.parse().expect("invalid HTTP_ENGINE_MAX_JOB_REQUESTS");
         }
 
+        if let Ok(max) = std::env::var("HTTP_ENGINE_MAX_REQUEST_BYTES") {
+            cfg.max_request_bytes = max.parse().expect("invalid HTTP_ENGINE_MAX_REQUEST_BYTES");
+        }
+
         let token_display = cfg.auth_token.clone();
         let (app, _state) = build_app(cfg).expect("failed to initialize engine-server");
 

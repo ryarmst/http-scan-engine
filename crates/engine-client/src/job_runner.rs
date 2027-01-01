@@ -1400,12 +1400,18 @@ async fn run_concurrent_plans(
     plans: impl Iterator<Item = (RequestPlan, Payloads)> + Send,
 ) -> Result<(), EngineError> {
     let mut join_set = JoinSet::new();
+    let mut stopped = Ok(());
 
     for (plan, applied) in plans {
         // Continuously drain completed tasks so memory stays O(max_concurrency).
         while join_set.try_join_next().is_some() {}
 
-        ctx.checkpoint().await?;
+        // The requests that are already sent still get their answers and their records. Leaving here at once would
+        // drop them with the set, although the server has seen them.
+        if let Err(e) = ctx.checkpoint().await {
+            stopped = Err(e);
+            break;
+        }
         let permit = ctx.inner.concurrency_gate.acquire().await;
         let ctx_c = ctx.clone();
         join_set.spawn(async move {
@@ -1417,5 +1423,5 @@ async fn run_concurrent_plans(
     }
 
     while join_set.join_next().await.is_some() {}
-    Ok(())
+    stopped
 }

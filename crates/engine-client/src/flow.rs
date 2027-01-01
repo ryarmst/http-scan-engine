@@ -14,7 +14,7 @@ use engine_core::{
     TransitionAction, ValueTransform, VarScope,
 };
 use hmac::{Hmac, Mac};
-use regex::Regex;
+use engine_core::compiled_regex;
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 
@@ -111,7 +111,7 @@ pub fn apply_transforms(
                 pattern,
                 replacement,
             } => {
-                let re = Regex::new(pattern)
+                let re = compiled_regex(pattern)
                     .map_err(|e| EngineError::DerivedField(format!("bad regex '{pattern}': {e}")))?;
                 re.replace_all(&cur, replacement.as_str()).into_owned()
             }
@@ -164,7 +164,7 @@ pub fn run_extractor(
             pattern,
             group,
         } => {
-            let re = Regex::new(pattern)
+            let re = compiled_regex(pattern)
                 .map_err(|e| EngineError::Parse(format!("invalid extractor regex '{pattern}': {e}")))?;
             let haystack = match (target, &rec.response) {
                 (ExtractTarget::Body, Some(r)) => r.body_text_lossy().into_owned(),

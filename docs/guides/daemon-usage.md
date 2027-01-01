@@ -10,6 +10,7 @@
 | `HTTP_ENGINE_TOKEN` | Random ULID printed at startup | Shared bearer token required on `/rpc` and `/ws`. |
 | `HTTP_ENGINE_DB` | In-memory SQLite | Path to persistent WAL-mode SQLite file. |
 | `HTTP_ENGINE_MAX_JOB_REQUESTS` | `10000000` | `jobs.create` refuses a job with more requests. They are counted before any is built. |
+| `HTTP_ENGINE_MAX_REQUEST_BYTES` | `268435456` (256 MiB) | `/rpc` refuses a larger request with HTTP 413. Payload lists and jobs with their requests written out come this way. |
 | `HTTP_ENGINE_WORKER_THREADS` | CPU core count | Explicit Tokio OS worker thread count. |
 | `HTTP_ENGINE_MAX_IDLE_PER_HOST` | `64` | Max pooled idle HTTP/1.1 keep-alive connections per host key. |
 | `HTTP_ENGINE_MAX_H2_STREAMS` | `100` | Max concurrent streams per shared HTTP/2 connection. |
