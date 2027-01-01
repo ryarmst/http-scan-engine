@@ -13,6 +13,9 @@ use engine_h2::H2MultiplexClient;
 use engine_h3::QuinnH3Connection;
 use tokio::sync::Mutex;
 
+/// How many servers are remembered for having chosen HTTP/1.1.
+const MOST_H1_CHOSEN: usize = 4096;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PoolKey {
     pub scheme: Scheme,
@@ -165,6 +168,10 @@ impl ConnectionPool {
     pub fn note_choice(&self, key: &PoolKey, h1: bool) {
         let mut chosen = self.h1_chosen.lock().unwrap();
         if h1 {
+            // Forgetting them only costs the first requests to each a wait, and a daemon runs for long.
+            if chosen.len() >= MOST_H1_CHOSEN {
+                chosen.clear();
+            }
             chosen.insert(key.clone());
         } else {
             chosen.remove(key);

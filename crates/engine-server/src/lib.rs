@@ -7,7 +7,6 @@ pub mod ws;
 
 use std::sync::Arc;
 
-use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderValue, Method};
 use axum::routing::{get, post};
 use axum::Router;
@@ -36,11 +35,10 @@ pub fn build_app(config: ServerConfig) -> Result<(Router, Arc<ServerState>), Eng
             .allow_headers(Any)
     };
 
-    let max_request_bytes = config.max_request_bytes;
     let state = ServerState::new(config)?;
     let router = Router::new()
         .route("/health", get(rpc::health_handler))
-        .route("/rpc", post(rpc::rpc_handler).layer(DefaultBodyLimit::max(max_request_bytes)))
+        .route("/rpc", post(rpc::rpc_handler))
         .route("/ws", get(ws::ws_handler))
         .layer(cors)
         .with_state(state.clone());

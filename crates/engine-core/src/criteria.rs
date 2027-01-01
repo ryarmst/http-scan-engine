@@ -63,7 +63,7 @@ pub fn validate_criterion(c: &Criterion) -> Result<(), EngineError> {
                     "regex criterion requires a non-empty `context`".into(),
                 ));
             }
-            Regex::new(cond)
+            compiled_regex(cond)
                 .map_err(|e| EngineError::Parse(format!("invalid regex criterion '{cond}': {e}")))?;
             Ok(())
         }

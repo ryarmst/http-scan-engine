@@ -54,7 +54,7 @@ Every answer is a JSON-RPC one, also if the HTTP status is not 200. A request th
 | `jobs.updateRate` | `{ jobId, rate: RatePolicy }` | `{ ok: true, effectiveRate }` | Hot-updates RPS cap and concurrency without restarting the job. |
 | `jobs.updateSessionSlot` | `{ jobId, slotId, update: SessionSlotUpdate, autoResumeSlot?: bool }` | `{ ok: true, reQueuedCount }` | Updates a specific named `SessionSlot`'s placements and cookies (`cookies` replaces all cookies of the slot; after Orchestrator runs a WASMS login Workflow), releasing only that slot's held/re-queued requests. |
 | `jobs.getSessionSlot` | `{ jobId, slotId }` | `{ placements, vars, cookies, paused }` | What a slot holds now, so that a borrowed session can go back with its current cookies. It also works for the last 100 jobs that have ended, until the daemon stops. The answer contains credentials. |
-| `jobs.cancel` | `{ jobId }` | `{ ok: true, summary }` | Gracefully terminates the job and flushes all sinks. |
+| `jobs.cancel` | `{ jobId }` | `{ ok: true, status }` | Stops the job from sending more. Requests that were already sent still get their answers and their records. Until then the state is `running`, with the cancel in `pause_reason`. Once it is `cancelled`, every result is stored and can be read. A job that a trigger aborts ends the same way, as `aborted`. |
 | `jobs.delete` | `{ jobId, keepExchangeIds?: ExchangeId[] }` | `{ deleted, kept, purged: bool, bytes }` | Deletes a job that has ended, with its results except those in `keepExchangeIds`. Refuses a job that still runs, and an ID that isn't a result of the job. |
 | `storage.purge` | `{}` | `{ purged: bool, bytes }` | Removes deleted data from the files if `jobs.delete` couldn't. |
 
@@ -216,7 +216,7 @@ One message for each exchange, for clients that subscribe to the `exchanges` cha
 
 #### E. Dropped Messages (`lagged`)
 
-The daemon holds about 1,000 messages for a client that reads slower than they come, and drops the oldest after that. The client is told how many it missed, and goes on getting the later ones. The results are all in the database, so read `results.query` for what was missed.
+The daemon holds about 1,000 messages for a client that reads slower than they come, and drops the oldest after that. The client is told how many it missed, and goes on getting the later ones. The number counts all messages of the daemon, also those of jobs and channels that the client didn't subscribe to. The results are all in the database, so read `results.query` for what was missed.
 
 ```jsonc
 { "type": "lagged", "missed": 3977 }
