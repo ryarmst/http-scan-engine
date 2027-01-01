@@ -181,7 +181,7 @@ impl ExchangeSink for BusSink {
 }
 
 /// Runs work on the database that can take a while, without holding up requests.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, EngineError> + Send + 'static) -> Result<T, EngineError> {
+pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, EngineError> + Send + 'static) -> Result<T, EngineError> {
     tokio::task::spawn_blocking(work)
         .await
         .unwrap_or_else(|e| Err(EngineError::Batch(format!("storage task panicked: {e}"))))
@@ -369,7 +369,7 @@ impl ServerState {
                 .is_empty();
         match known {
             true => Ok(id),
-            false => Err(EngineError::InvalidTarget(format!("job not found: {job_id}"))),
+            false => Err(EngineError::NotFound(format!("job not found: {job_id}"))),
         }
     }
 
@@ -435,7 +435,7 @@ impl ServerState {
         let h = self
             .get_job(job_id)
             .await
-            .ok_or_else(|| EngineError::InvalidTarget(format!("job not found: {job_id}")))?;
+            .ok_or_else(|| EngineError::NotFound(format!("job not found: {job_id}")))?;
         h.pause(PauseReason::operator(
             reason.unwrap_or_else(|| "paused via control plane".into()),
         ))
@@ -447,7 +447,7 @@ impl ServerState {
         let h = self
             .get_job(job_id)
             .await
-            .ok_or_else(|| EngineError::InvalidTarget(format!("job not found: {job_id}")))?;
+            .ok_or_else(|| EngineError::NotFound(format!("job not found: {job_id}")))?;
         h.resume().await?;
         self.status(&h).await
     }
@@ -456,7 +456,7 @@ impl ServerState {
         let h = self
             .get_job(job_id)
             .await
-            .ok_or_else(|| EngineError::InvalidTarget(format!("job not found: {job_id}")))?;
+            .ok_or_else(|| EngineError::NotFound(format!("job not found: {job_id}")))?;
         h.update_rate(rate).await
     }
 
@@ -470,7 +470,7 @@ impl ServerState {
         let h = self
             .get_job(job_id)
             .await
-            .ok_or_else(|| EngineError::InvalidTarget(format!("job not found: {job_id}")))?;
+            .ok_or_else(|| EngineError::NotFound(format!("job not found: {job_id}")))?;
         h.update_session_slot(slot_id, update, auto_resume_slot)
             .await
     }
@@ -479,7 +479,7 @@ impl ServerState {
         let h = self
             .get_job(job_id)
             .await
-            .ok_or_else(|| EngineError::InvalidTarget(format!("job not found: {job_id}")))?;
+            .ok_or_else(|| EngineError::NotFound(format!("job not found: {job_id}")))?;
         h.session_slot(slot_id).await
     }
 
@@ -487,7 +487,7 @@ impl ServerState {
         let h = self
             .get_job(job_id)
             .await
-            .ok_or_else(|| EngineError::InvalidTarget(format!("job not found: {job_id}")))?;
+            .ok_or_else(|| EngineError::NotFound(format!("job not found: {job_id}")))?;
         h.cancel().await?;
         self.status(&h).await
     }
@@ -542,7 +542,7 @@ impl ServerState {
             .await
             .get(session_id)
             .cloned()
-            .ok_or_else(|| EngineError::InvalidTarget(format!("session not found: {session_id}")))?;
+            .ok_or_else(|| EngineError::NotFound(format!("session not found: {session_id}")))?;
 
         self.engine
             .rate_budgets()
@@ -576,8 +576,15 @@ impl ServerState {
             .await
             .get(session_id)
             .cloned()
-            .ok_or_else(|| EngineError::InvalidTarget(format!("session not found: {session_id}")))?;
+            .ok_or_else(|| EngineError::NotFound(format!("session not found: {session_id}")))?;
 
+        // The budgets hold for every request of the daemon, as they do for `sessions.send`.
+        for item in &items {
+            self.engine
+                .rate_budgets()
+                .acquire(&item.target.host, item.options.session_slot.as_deref())
+                .await;
+        }
         let mut gate = sess.engine.batch(strategy);
         for item in items {
             gate.queue(item);
@@ -604,7 +611,7 @@ impl ServerState {
             .lock()
             .await
             .remove(session_id)
-            .ok_or_else(|| EngineError::InvalidTarget(format!("session not found: {session_id}")))?;
+            .ok_or_else(|| EngineError::NotFound(format!("session not found: {session_id}")))?;
         let completed = sess.completed.load(Ordering::Relaxed);
         let _ = self.bus_tx.send(BusMessage::Event {
             job_id: sess.job_id.prefixed(),

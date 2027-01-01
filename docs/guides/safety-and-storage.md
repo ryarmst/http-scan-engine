@@ -20,7 +20,7 @@ Attach a `SafetyPolicy` to any `ScanJobSpec` to protect target stability automat
 
 - **Per-endpoint latency drift (`LatencyDriftRule`):** Calibrates baseline TTFB (`p50` or `p95`) per `baseline_key`, monitors a rolling window, and automatically transitions the job to `Throttle` or `Pause` (`EngineEvent::SafetyAlert`) when latency drifts beyond the configured multiplier or absolute delta.
 - **Time-based check exemptions:** Requests marked with `expected_delay` (e.g., a deliberate 5-second sleep probe) or `exclude_from_drift = true` never poison the latency baseline or trigger false pauses.
-- **Error / 5xx / 429 & custom WAF triggers:** Monitors sliding error rates, honors `Retry-After` headers, and evaluates custom `TriggerRule`s (using WASMS `Criterion`, e.g., matching a WAF header like `X-ShieldWall: block`) to tag, pin evidence, pause a slot, or pause/abort the job.
+- **Error / 5xx / 429 & custom WAF triggers:** Monitors sliding error rates, honors `Retry-After` headers (no request of the job is sent until the time is over, and a job without a rate limit then steps down from the rate at which it was sending), and evaluates custom `TriggerRule`s (using WASMS `Criterion`, e.g., matching a WAF header like `X-ShieldWall: block`) to tag, pin evidence, pause a slot, or pause/abort the job.
 - **Engine-wide keyed `RateBudgetManager`:** Shares RPS budgets across concurrent jobs by `Global`, `Host(host)`, or `SessionSlot(slot_id)`.
 
 ---

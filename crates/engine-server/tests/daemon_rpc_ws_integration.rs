@@ -834,3 +834,39 @@ async fn a_subscriber_that_falls_behind_is_told_and_still_gets_later_messages() 
         }
     }
 }
+
+#[tokio::test]
+async fn what_is_not_there_has_one_error_code_and_every_engine_error_its_kind() {
+    let (app, _state) = build_app(ServerConfig { auth_token: "t".into(), ..ServerConfig::default() }).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let call = |method: &'static str, params: Value| async move {
+        let body = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})).unwrap();
+        post_rpc(port, Some("t"), body).await.1["error"].clone()
+    };
+    let unknown = "job_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    for (method, params) in [
+        ("jobs.get", json!({ "jobId": unknown })),
+        ("jobs.pause", json!({ "jobId": unknown })),
+        ("jobs.resume", json!({ "jobId": unknown })),
+        ("jobs.cancel", json!({ "jobId": unknown })),
+        ("jobs.delete", json!({ "jobId": unknown })),
+        ("results.query", json!({ "jobId": unknown })),
+        ("results.getExchange", json!({ "exchangeId": "ex_none" })),
+        ("sessions.close", json!({ "sessionId": "sess_none" })),
+    ] {
+        let error = call(method, params).await;
+        assert_eq!((&error["code"], &error["data"]["kind"]), (&json!(-32004), &json!("not_found")), "{method}: {error}");
+    }
+    // The text that clients matched before there was a code is still there.
+    assert!(call("jobs.cancel", json!({ "jobId": unknown })).await["message"].as_str().unwrap().contains("job not found"));
+
+    let safety = SafetyPolicy { scope_allowlist: vec!["(".into()], ..SafetyPolicy::disabled() };
+    let blocked = call("sessions.open", json!({ "name": "s", "safety": safety })).await;
+    assert_eq!((&blocked["code"], &blocked["data"]["kind"]), (&json!(-32000), &json!("invalid_target")), "{blocked}");
+    let wrong = call("jobs.get", json!({})).await;
+    assert_eq!((&wrong["code"], wrong.get("data")), (&json!(-32602), None), "{wrong}");
+}

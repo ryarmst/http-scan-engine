@@ -62,19 +62,45 @@ fn main() {
         }
 
         let token_display = cfg.auth_token.clone();
-        let (app, _state) = build_app(cfg).expect("failed to initialize engine-server");
+        let (app, state) = build_app(cfg).expect("failed to initialize engine-server");
 
         let listener = TcpListener::bind(bind_addr)
             .await
             .expect("failed to bind engine-server listener");
-        println!("http-engine-server listening on http://{bind_addr}");
+        // The address that was really bound: with port 0, the system chooses a free one, and a caller reads it here.
+        let bound = listener.local_addr().unwrap_or(bind_addr);
+        println!("http-engine-server listening on http://{bound}");
         if let Some(n) = configured_threads {
             println!("Tokio worker threads: {n}");
         }
         println!("Bearer token: {token_display}");
 
-        axum::serve(listener, app)
-            .await
-            .expect("engine-server exited with error");
+        tokio::select! {
+            served = axum::serve(listener, app) => served.expect("engine-server exited with error"),
+            () = asked_to_stop() => {}
+        }
+        // Results that are queued for the database are written before the process ends. Jobs that still run are
+        // shown as interrupted after the next start.
+        if let Err(e) = state.sqlite.flush_async().await {
+            eprintln!("results could not be written on shutdown: {e}");
+        }
     });
+}
+
+/// Ends on Ctrl+C or, on Unix, on SIGTERM.
+async fn asked_to_stop() {
+    let interrupt = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    {
+        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to listen for SIGTERM");
+        tokio::select! {
+            () = interrupt => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    interrupt.await;
 }

@@ -11,6 +11,7 @@ use engine_core::{
 use engine_h1::H1Connection;
 use engine_h2::H2MultiplexClient;
 use engine_h3::QuinnH3Connection;
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 /// How many servers are remembered for having chosen HTTP/1.1.
@@ -40,15 +41,11 @@ impl PoolKey {
         h3: Option<&Http3Profile>,
     ) -> Self {
         let proxy_key = proxy.map(|p| format!("{p:?}"));
+        // The whole profile, with the client certificate and the trusted roots: a connection that was opened as one
+        // identity must never carry the request of another. Hashed, because the profile holds a private key.
         let tls_key = tls.map(|t| {
-            format!(
-                "{}:{}:{:?}:{:?}:{:?}",
-                t.danger_accept_invalid_certs,
-                t.extra_root_certs_pem.len(),
-                t.alpn_protocols,
-                t.impersonate_preset,
-                t.fingerprint
-            )
+            let profile = serde_json::to_vec(t).expect("a TLS profile is plain data");
+            hex::encode(Sha256::digest(profile))
         });
         let h2_key = h2.map(|p| format!("{p:?}"));
         let h3_key = h3.map(|p| format!("{p:?}"));
@@ -124,6 +121,7 @@ pub struct ConnectionPool {
     dial_locks: Mutex<HashMap<PoolKey, Arc<Mutex<()>>>>,
     /// Keys whose server chose HTTP/1.1 when it could have chosen HTTP/2.
     h1_chosen: std::sync::Mutex<HashSet<PoolKey>>,
+    last_pruned: std::sync::Mutex<Instant>,
     max_idle_per_key: usize,
     max_streams_per_h2: usize,
     max_streams_per_h3: usize,
@@ -143,6 +141,7 @@ impl ConnectionPool {
             h3_shared: Mutex::new(HashMap::new()),
             dial_locks: Mutex::new(HashMap::new()),
             h1_chosen: std::sync::Mutex::new(HashSet::new()),
+            last_pruned: std::sync::Mutex::new(Instant::now()),
             max_idle_per_key,
             max_streams_per_h2: max_streams_per_h2.max(1),
             max_streams_per_h3: max_streams_per_h3.max(1),
@@ -150,8 +149,60 @@ impl ConnectionPool {
         }
     }
 
+    /// Closes what has been idle for too long, for every host. A lookup only clears the list of its own host, so the
+    /// connections to hosts that a scan has moved on from would otherwise stay open for good. Runs at most once in
+    /// half the idle time, from the calls that every request makes on its way to a connection.
+    async fn prune_if_due(&self) {
+        let now = Instant::now();
+        {
+            let mut last = self.last_pruned.lock().unwrap();
+            if now.duration_since(*last) < (self.idle_ttl / 2).max(Duration::from_secs(1)) {
+                return;
+            }
+            *last = now;
+        }
+        self.prune(now).await;
+    }
+
+    /// See [`Self::prune_if_due`]. Gives how many HTTP/1.1 connections, shared connections and dial locks are left.
+    pub async fn prune(&self, now: Instant) -> (usize, usize, usize) {
+        let fresh = |since: Instant| now.duration_since(since) <= self.idle_ttl;
+        let h1 = {
+            let mut map = self.h1_idle.lock().await;
+            map.retain(|_, list| {
+                list.retain_mut(|e| fresh(e.idle_since) && e.stream.is_healthy());
+                !list.is_empty()
+            });
+            map.values().map(Vec::len).sum::<usize>()
+        };
+        let h2 = {
+            let mut map = self.h2_shared.lock().await;
+            map.retain(|_, list| {
+                list.retain(|e| e.client.is_healthy() && (e.client.in_flight() > 0 || fresh(e.last_used)));
+                !list.is_empty()
+            });
+            map.values().map(Vec::len).sum::<usize>()
+        };
+        let h3 = {
+            let mut map = self.h3_shared.lock().await;
+            map.retain(|_, list| {
+                list.retain(|e| e.conn.is_healthy() && (e.in_flight.load(Ordering::Relaxed) > 0 || fresh(e.last_used)));
+                !list.is_empty()
+            });
+            map.values().map(Vec::len).sum::<usize>()
+        };
+        let locks = {
+            let mut map = self.dial_locks.lock().await;
+            // Nobody else holds a lock that only the map refers to.
+            map.retain(|_, lock| Arc::strong_count(lock) > 1);
+            map.len()
+        };
+        (h1, h2 + h3, locks)
+    }
+
     /// Return a per-`PoolKey` lock used to coalesce concurrent cold H2/H3 dials.
     pub async fn dial_lock(&self, key: &PoolKey) -> Arc<Mutex<()>> {
+        self.prune_if_due().await;
         let mut map = self.dial_locks.lock().await;
         map.entry(key.clone())
             .or_insert_with(|| Arc::new(Mutex::new(())))
@@ -180,6 +231,7 @@ impl ConnectionPool {
 
     /// Check out an idle HTTP/1.1 keep-alive connection.
     pub async fn checkout_h1(&self, key: &PoolKey) -> Option<PooledConn> {
+        self.prune_if_due().await;
         let mut map = self.h1_idle.lock().await;
         let list = map.get_mut(key)?;
         let now = Instant::now();
@@ -196,6 +248,7 @@ impl ConnectionPool {
         if conn.is_closed() || self.max_idle_per_key == 0 {
             return;
         }
+        self.prune_if_due().await;
         meta.reused = true;
         let mut map = self.h1_idle.lock().await;
         let list = map.entry(key).or_default();
@@ -281,6 +334,7 @@ impl ConnectionPool {
         conn: QuinnH3Connection,
         meta: ConnectionMetadata,
     ) -> H3StreamGuard {
+        self.prune_if_due().await;
         let in_flight = Arc::new(AtomicUsize::new(1));
         if conn.is_healthy() {
             let mut map = self.h3_shared.lock().await;

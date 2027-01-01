@@ -5,7 +5,7 @@
 //! - `SqliteSink`: WAL-mode SQLite with indexed metrics + typed `Attribution` columns + job checkpoints + query/summary API
 //! - `FanoutSink`: multi-sink composition
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -28,6 +28,11 @@ pub trait ExchangeSink: Send + Sync {
     }
     async fn flush(&self) -> Result<(), EngineError> {
         Ok(())
+    }
+    /// Called once when a job ends, after its last record. Fails if the sink lost records of this job, so that the job
+    /// doesn't end as if all its results were there.
+    async fn finish_job(&self, _job_id: JobId) -> Result<(), EngineError> {
+        self.flush().await
     }
 }
 
@@ -77,11 +82,22 @@ impl ExchangeSink for FanoutSink {
         Ok(())
     }
 
+    /// Every sink is flushed, also after one that failed. The first error is returned.
     async fn flush(&self) -> Result<(), EngineError> {
+        let mut first = Ok(());
         for s in &self.sinks {
-            s.flush().await?;
+            first = first.and(s.flush().await);
         }
-        Ok(())
+        first
+    }
+
+    /// Every sink ends the job, also after one that failed. The first error is returned.
+    async fn finish_job(&self, job_id: JobId) -> Result<(), EngineError> {
+        let mut first = Ok(());
+        for s in &self.sinks {
+            first = first.and(s.finish_job(job_id).await);
+        }
+        first
     }
 }
 
@@ -647,7 +663,12 @@ pub struct SqliteSink {
     tx: std::sync::mpsc::SyncSender<DbWriteCmd>,
     /// One deletion at a time. Others can use the connection between its steps.
     deleting: StdMutex<()>,
+    /// Records that a failed write lost, by job: how many, and the first error. A job takes its entry when it ends.
+    lost: Lost,
 }
+
+/// How many records of each job a failed write lost, and the first error.
+type Lost = Arc<StdMutex<HashMap<Option<JobId>, (u64, String)>>>;
 
 /// What `delete_job` did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -796,6 +817,8 @@ impl SqliteSink {
         let shared_conn = Arc::new(StdMutex::new(conn));
         let (tx, rx) = std::sync::mpsc::sync_channel::<DbWriteCmd>(8192);
         let writer_conn = shared_conn.clone();
+        let lost = Lost::default();
+        let writer_lost = lost.clone();
 
         std::thread::Builder::new()
             .name("http-engine-sqlite-writer".into())
@@ -827,6 +850,13 @@ impl SqliteSink {
                     } else {
                         Ok(())
                     };
+                    // The whole batch is rolled back with the record that failed.
+                    if let Err(e) = &write_res {
+                        let mut lost = writer_lost.lock().unwrap();
+                        for rec in &batch {
+                            lost.entry(rec.job_id).or_insert_with(|| (0, e.clone())).0 += 1;
+                        }
+                    }
                     batch.clear();
 
                     for waiter in flush_waiters.drain(..) {
@@ -840,6 +870,7 @@ impl SqliteSink {
             conn: shared_conn,
             tx,
             deleting: StdMutex::new(()),
+            lost,
         })
     }
 
@@ -1229,6 +1260,22 @@ impl SqliteSink {
         Ok(None)
     }
 
+    /// The exchanges with these IDs, in their order. One that isn't stored is left out.
+    pub fn get_exchanges(&self, exchange_ids: &[String]) -> Result<Vec<ExchangeRecord>, EngineError> {
+        self.flush_sync()?;
+        let failed = sqlite("reading exchanges");
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached("SELECT record_json FROM exchanges WHERE exchange_id = ?1").map_err(&failed)?;
+        let mut out = Vec::with_capacity(exchange_ids.len());
+        for id in exchange_ids {
+            let json: Option<String> = stmt.query_row(params![id], |r| r.get(0)).optional().map_err(&failed)?;
+            if let Some(json) = json {
+                out.push(serde_json::from_str(&json).map_err(|e| EngineError::Serialization(e.to_string()))?);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn count_for_job(&self, job_id: &str) -> Result<u64, EngineError> {
         self.flush_sync()?;
         let conn = self.conn.lock().unwrap();
@@ -1351,6 +1398,14 @@ impl ExchangeSink for SqliteSink {
 
     async fn flush(&self) -> Result<(), EngineError> {
         self.flush_async().await
+    }
+
+    async fn finish_job(&self, job_id: JobId) -> Result<(), EngineError> {
+        let flushed = self.flush_async().await;
+        match self.lost.lock().unwrap().remove(&Some(job_id)) {
+            Some((count, first)) => Err(EngineError::Batch(format!("{count} results of the job could not be stored: {first}"))),
+            None => flushed,
+        }
     }
 }
 
