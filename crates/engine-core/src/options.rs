@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use regex::Regex;
@@ -762,6 +763,7 @@ pub struct ScopeGuardrail {
     max_safety_class: SafetyClass,
     /// A wider limit that also applies.
     outer: Option<Arc<ScopeGuardrail>>,
+    budget: Option<Arc<RequestBudget>>,
 }
 
 impl Default for ScopeGuardrail {
@@ -771,7 +773,42 @@ impl Default for ScopeGuardrail {
             excludes: Vec::new(),
             max_safety_class: SafetyClass::ExternalSideEffect,
             outer: None,
+            budget: None,
         }
+    }
+}
+
+/// Counts the requests of a job where they go out, and refuses those beyond its limit.
+#[derive(Debug, Default)]
+pub struct RequestBudget {
+    most: Option<u64>,
+    sent: Mutex<u64>,
+    refused: AtomicBool,
+}
+
+impl RequestBudget {
+    pub fn new(most: Option<u64>) -> Self {
+        Self { most, ..Self::default() }
+    }
+
+    pub fn sent(&self) -> u64 {
+        *self.sent.lock().unwrap()
+    }
+
+    /// The limit, once a request was refused because of it.
+    pub fn exhausted(&self) -> Option<u64> {
+        self.most.filter(|_| self.refused.load(Ordering::SeqCst))
+    }
+
+    /// Counts `n` requests that go out together, or refuses all of them.
+    fn spend(&self, n: u64) -> Result<(), EngineError> {
+        let mut sent = self.sent.lock().unwrap();
+        if let Some(most) = self.most.filter(|most| n > most.saturating_sub(*sent)) {
+            self.refused.store(true, Ordering::SeqCst);
+            return Err(EngineError::RequestLimit(most));
+        }
+        *sent += n;
+        Ok(())
     }
 }
 
@@ -794,7 +831,27 @@ impl ScopeGuardrail {
             excludes,
             max_safety_class,
             outer: None,
+            budget: None,
         })
+    }
+
+    /// The same limit, which also counts what is sent.
+    pub fn with_budget(self, budget: Arc<RequestBudget>) -> Self {
+        Self { budget: Some(budget), ..self }
+    }
+
+    /// The limit of the job, once a request was refused because of it.
+    pub fn request_limit_reached(&self) -> Option<u64> {
+        let own = self.budget.as_ref().and_then(|b| b.exhausted());
+        own.or_else(|| self.outer.as_ref().and_then(|o| o.request_limit_reached()))
+    }
+
+    /// Has to be called right before `n` requests are sent, after everything else that could refuse them.
+    pub fn spend(&self, n: u64) -> Result<(), EngineError> {
+        if let Some(budget) = &self.budget {
+            budget.spend(n)?;
+        }
+        self.outer.as_ref().map_or(Ok(()), |o| o.spend(n))
     }
 
     /// This limit, for something that is also held to `outer`.

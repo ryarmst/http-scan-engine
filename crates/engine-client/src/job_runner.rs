@@ -11,7 +11,7 @@ use engine_core::{
     apply_derived_fields, evaluate_all_criteria, validate_criterion, AppliedPayload, BatchResult,
     ConnectOptions, EngineError, EngineEvent, EvalContext, ExchangeId, FlowSpec, PayloadSource, RunFailure,
     ExchangeRecord, ExecutionPolicy, JobId, JobSnapshot, JobState, JobSummary, MaterializeContext, PauseReason,
-    RatePolicy, RequestOptions, RequestPlan, RetentionPolicy, SafetyPolicy,
+    RatePolicy, RequestOptions, RequestBudget, RequestPlan, RetentionPolicy, SafetyPolicy,
     ScanJobSpec, ScopeGuardrail, SessionSlotState, SessionSlotUpdate,
     SkippedTarget, SyncStrategy, Target, TriggerAction,
     TriggerHit, TriggerRule, WorkloadSpec,
@@ -72,6 +72,7 @@ struct JobControlInner {
     slots: SessionSlotManager,
     health: Mutex<HealthMonitor>,
     guardrail: ScopeGuardrail,
+    budget: Arc<RequestBudget>,
     triggers: Vec<TriggerRule>,
     payload_sets: PayloadSets,
     default_derived: Vec<engine_core::DerivedField>,
@@ -145,6 +146,15 @@ impl JobControlInner {
         self.announce(new_state, reason).await;
     }
 
+    /// Ends the job if a request was refused because of `max_requests`.
+    async fn stop_at_limit(&self) {
+        if let Some(most) = self.budget.exhausted() {
+            if !self.winding_down() && !self.aborted.swap(true, Ordering::SeqCst) {
+                self.wind_down(PauseReason::request_limit(most)).await;
+            }
+        }
+    }
+
     async fn announce(&self, new_state: JobState, reason: Option<PauseReason>) {
         let detail = reason.map(|r| format!("{}: {}", r.source, r.detail));
         self.emit(EngineEvent::JobLifecycle {
@@ -181,6 +191,7 @@ impl JobControlInner {
             total: self.total,
             failed: self.failed.load(Ordering::Relaxed),
             blocked: self.blocked.load(Ordering::Relaxed),
+            sent: self.budget.sent(),
             skipped_targets: self.skipped_targets.clone(),
             failed_runs: self.failed_runs.load(Ordering::Relaxed),
             run_failures: self.run_failures.lock().await.clone(),
@@ -196,6 +207,8 @@ impl JobControlInner {
         result: Result<(), EngineError>,
         start: Instant,
     ) -> Result<JobSummary, EngineError> {
+        // A script can go on after a refused request, and then end like any other.
+        self.stop_at_limit().await;
         // A job whose results could not all be stored hasn't done its work, whatever it sent.
         let stored = self.sink.finish_job(self.job_id).await;
         // With an error of the job itself, both are told: the error must not hide that results are missing.
@@ -282,6 +295,10 @@ impl ScanContext {
             }
             notified.await;
         }
+    }
+
+    pub(crate) async fn stop_at_limit(&self) {
+        self.inner.stop_at_limit().await;
     }
 
     /// Ends once the job was cancelled or aborted.
@@ -430,17 +447,24 @@ impl ScanContext {
             Ok(result) => {
                 // The exchanges are in the order of the plans.
                 let mut worst = HealthDecision::Continue;
-                for (ex, plan) in result.exchanges.iter().zip(&plans) {
+                // Like any other request beyond the limit of the job, those of a gate have no record.
+                let sent = |ex: &ExchangeRecord| ex.error.as_ref().is_none_or(|e| !e.is_request_limit());
+                for (ex, plan) in result.exchanges.iter().zip(&plans).filter(|(ex, _)| sent(ex)) {
                     let mut ex = ex.clone();
                     worst = worst.or_worse(self.judge(&mut ex, plan, &baseline_key(plan), true).await);
                     self.record(ex, &plan.options).await?;
                 }
+                self.inner.stop_at_limit().await;
                 // They went out together, so the job waits once, and not once for each of them.
                 self.apply_health_decision(worst).await;
-                if let (Some(plan), true) = (plans.first(), result.exchanges.iter().all(|ex| ex.response.is_none())) {
+                if let (Some(plan), true) = (plans.first(), result.exchanges.iter().all(|ex| ex.response.is_none() && sent(ex))) {
                     self.unanswered(&EngineError::Batch("no request of the batch was answered".into()), &plan.options).await;
                 }
                 Ok(result)
+            }
+            Err(err) if err.is_request_limit() => {
+                self.inner.stop_at_limit().await;
+                Err(err)
             }
             Err(err) => {
                 let took = started.elapsed();
@@ -555,6 +579,11 @@ impl ScanContext {
                 self.store(rec.clone(), &options).await?;
                 Ok(rec)
             }
+            // This request wasn't sent, or nobody could check whether its answer only says that the session has ended.
+            (Err(err), _) if err.is_request_limit() => {
+                self.inner.stop_at_limit().await;
+                Err(err)
+            }
             (Err(err), Some((plan, started))) => {
                 let took = started.map_or(Duration::ZERO, |s| s.elapsed());
                 self.record_failure(&plan, applied(&payloads), &err, took).await?;
@@ -662,7 +691,9 @@ impl ScanContext {
 
             match send_res {
                 Err(err) => {
-                    self.unanswered(&err, &plan.options).await;
+                    if !err.is_request_limit() {
+                        self.unanswered(&err, &plan.options).await;
+                    }
                     return Err(err);
                 }
                 Ok(mut rec) => {
@@ -1179,6 +1210,8 @@ fn set_up(
         &config.safety.scope_excludes,
         config.safety.max_safety_class,
     )?;
+    let budget = Arc::new(RequestBudget::new(config.execution.max_requests));
+    let guardrail = guardrail.with_budget(budget.clone());
     // Also holds for what a job sends without asking here first, such as redirects and session checks.
     let engine = engine.within(guardrail.clone()).with_defaults(&config.execution);
     let (events_tx, _) = broadcast::channel(512);
@@ -1211,6 +1244,7 @@ fn set_up(
         slots: SessionSlotManager::new(config.session_slots),
         health: Mutex::new(HealthMonitor::new(config.safety.clone())),
         guardrail,
+        budget,
         triggers: config.triggers,
         payload_sets,
         default_derived: config.execution.default_derived_fields,

@@ -464,6 +464,10 @@ async fn run_step_list(
                         .await;
                     let r = match sent {
                         Ok(r) => r,
+                        Err(err) if err.is_request_limit() => {
+                            ctx.stop_at_limit().await;
+                            return Err(err);
+                        }
                         Err(err) => {
                             let took = started.elapsed();
                             ctx.record_failure(&req_plan, Vec::new(), &err, took).await?;

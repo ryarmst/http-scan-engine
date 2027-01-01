@@ -19,6 +19,10 @@ pub enum EngineError {
         max_allowed: crate::SafetyClass,
     },
 
+    /// The job has sent as many requests as it may. This one wasn't sent.
+    #[error("the job may send only {0} requests")]
+    RequestLimit(u64),
+
     #[error("insertion error: {0}")]
     Insertion(String),
 
@@ -81,7 +85,23 @@ impl ExchangeError {
     }
 }
 
+impl ExchangeError {
+    /// Whether the request wasn't sent because the job has reached its `max_requests`.
+    pub fn is_request_limit(&self) -> bool {
+        self.kind == "request_limit"
+    }
+}
+
 impl EngineError {
+    /// Whether the job has reached its `max_requests`.
+    pub fn is_request_limit(&self) -> bool {
+        match self {
+            EngineError::RequestLimit(_) => true,
+            EngineError::Resent(err) => err.is_request_limit(),
+            _ => false,
+        }
+    }
+
     /// The name stored as `error_kind`.
     pub fn kind(&self) -> &'static str {
         match self {
@@ -89,6 +109,7 @@ impl EngineError {
             EngineError::UnsupportedProtocol(_) => "unsupported_protocol",
             EngineError::ScopeBlocked { .. } => "scope_blocked",
             EngineError::SafetyClassExceeded { .. } => "safety_class_exceeded",
+            EngineError::RequestLimit(_) => "request_limit",
             EngineError::Insertion(_) => "insertion",
             EngineError::DerivedField(_) => "derived_field",
             EngineError::Serialization(_) => "serialization",

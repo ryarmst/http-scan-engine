@@ -565,6 +565,10 @@ pub struct ExecutionPolicy {
     /// report those in `JobSnapshot::skipped_targets`. By default such a job is refused.
     #[serde(default)]
     pub skip_invalid_targets: bool,
+    /// How many requests the job may send. Everything that goes to a server counts, as in `JobSnapshot::sent`. The
+    /// first request beyond that isn't sent, and the job ends as `aborted`.
+    #[serde(default)]
+    pub max_requests: Option<u64>,
 }
 
 /// Closed-loop adaptive concurrency & rate controller (AIMD + Vegas/BBR latency-knee & throughput plateau).
@@ -900,6 +904,14 @@ impl PauseReason {
         }
     }
 
+    /// The job has sent as many requests as it may.
+    pub fn request_limit(most: u64) -> Self {
+        Self {
+            source: "limit:max_requests".into(),
+            detail: crate::EngineError::RequestLimit(most).to_string(),
+        }
+    }
+
     pub fn safety(rule: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
             source: format!("safety:{}", rule.into()),
@@ -942,6 +954,10 @@ pub struct JobSnapshot {
     /// Requests that the scope or safety check refused. Nothing was sent.
     #[serde(default)]
     pub blocked: u64,
+    /// Requests that went out, also those without a record of their own: redirects that were followed, requests that
+    /// were sent again, and the checks whether a session still works. It includes requests whose connection failed.
+    #[serde(default)]
+    pub sent: u64,
     #[serde(default)]
     pub skipped_targets: Vec<SkippedTarget>,
     /// How many runs of a flow failed, such as the run of one payload.
