@@ -151,7 +151,7 @@ impl ConnectionPool {
 
     /// Closes what has been idle for too long, for every host. A lookup only clears the list of its own host, so the
     /// connections to hosts that a scan has moved on from would otherwise stay open for good. Runs at most once in
-    /// half the idle time, from the calls that add to the pool.
+    /// half the idle time, from the calls that every request makes on its way to a connection.
     async fn prune_if_due(&self) {
         let now = Instant::now();
         {
@@ -170,7 +170,7 @@ impl ConnectionPool {
         let h1 = {
             let mut map = self.h1_idle.lock().await;
             map.retain(|_, list| {
-                list.retain(|e| fresh(e.idle_since));
+                list.retain_mut(|e| fresh(e.idle_since) && e.stream.is_healthy());
                 !list.is_empty()
             });
             map.values().map(Vec::len).sum::<usize>()
@@ -231,6 +231,7 @@ impl ConnectionPool {
 
     /// Check out an idle HTTP/1.1 keep-alive connection.
     pub async fn checkout_h1(&self, key: &PoolKey) -> Option<PooledConn> {
+        self.prune_if_due().await;
         let mut map = self.h1_idle.lock().await;
         let list = map.get_mut(key)?;
         let now = Instant::now();
@@ -333,6 +334,7 @@ impl ConnectionPool {
         conn: QuinnH3Connection,
         meta: ConnectionMetadata,
     ) -> H3StreamGuard {
+        self.prune_if_due().await;
         let in_flight = Arc::new(AtomicUsize::new(1));
         if conn.is_healthy() {
             let mut map = self.h3_shared.lock().await;

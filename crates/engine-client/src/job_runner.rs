@@ -198,14 +198,17 @@ impl JobControlInner {
     ) -> Result<JobSummary, EngineError> {
         // A job whose results could not all be stored hasn't done its work, whatever it sent.
         let stored = self.sink.finish_job(self.job_id).await;
-        let result = match (result, stored) {
-            (Ok(()), Err(e)) => Err(e),
-            (result, Err(e)) => {
-                *self.error.lock().await = Some(e.to_string());
-                result
-            }
-            (result, Ok(())) => result,
+        // With an error of the job itself, both are told: the error must not hide that results are missing.
+        let lost = stored.err().map(|e| e.to_string());
+        let result = match (result, &lost) {
+            (Ok(()), Some(lost)) => Err(EngineError::Batch(lost.clone())),
+            (Err(e), Some(lost)) => Err(EngineError::Batch(format!("{e}; and {lost}"))),
+            (result, None) => result,
         };
+        // A job that was stopped keeps its state and its reason, and says this in `error`.
+        if let Some(lost) = &lost {
+            *self.error.lock().await = Some(lost.clone());
+        }
         let (final_state, err) = if self.cancelled.load(Ordering::SeqCst) {
             (JobState::Cancelled, None)
         } else if self.aborted.load(Ordering::SeqCst) {

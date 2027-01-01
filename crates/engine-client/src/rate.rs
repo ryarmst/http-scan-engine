@@ -224,12 +224,18 @@ struct RateLimiterState {
     next_allowed: Instant,
     /// Nothing is sent before this, whatever the rate.
     held_until: Option<Instant>,
-    /// When the last requests got their turn, to know the rate of a job that has no limit.
-    recent: VecDeque<Instant>,
+    /// The turns since `counted_since`, to know the rate of a job that has no limit.
+    turns: u64,
+    counted_since: Instant,
+    /// The rate over the second before `counted_since`.
+    last_rate: Option<f64>,
 }
 
-/// How many turns the observed rate is taken from.
-const RECENT_TURNS: usize = 32;
+/// A rate is taken from no shorter a time. A job starts as many requests as it may have in flight within a
+/// moment, and that burst is not the rate at which it sends.
+const SHORTEST_RATE_SPAN: Duration = Duration::from_millis(100);
+/// After this long, the count of turns starts again.
+const RATE_SPAN: Duration = Duration::from_secs(1);
 
 impl JobRateLimiter {
     pub fn new(policy: RatePolicy) -> Self {
@@ -242,7 +248,9 @@ impl JobRateLimiter {
                 effective_rps,
                 next_allowed: Instant::now(),
                 held_until: None,
-                recent: VecDeque::with_capacity(RECENT_TURNS),
+                turns: 0,
+                counted_since: Instant::now(),
+                last_rate: None,
             }),
         }
     }
@@ -264,11 +272,10 @@ impl JobRateLimiter {
     pub async fn throttle(&self, factor: f32, min_floor: f64) -> Option<f64> {
         let mut st = self.state.lock().await;
         // Without a limit, the step down starts from the rate at which the job really sends.
-        let observed = match (st.recent.front(), st.recent.back()) {
-            (Some(first), Some(last)) if st.recent.len() > 1 && last > first => {
-                Some((st.recent.len() - 1) as f64 / last.duration_since(*first).as_secs_f64())
-            }
-            _ => None,
+        let counted_for = st.counted_since.elapsed();
+        let observed = match counted_for >= SHORTEST_RATE_SPAN && st.turns > 0 {
+            true => Some(st.turns as f64 / counted_for.as_secs_f64()),
+            false => st.last_rate,
         };
         let current = st.effective_rps.or(observed).unwrap_or(50.0);
         let next = (current * factor as f64).max(min_floor.max(0.1));
@@ -305,10 +312,13 @@ impl JobRateLimiter {
             let mut st = self.state.lock().await;
             let jitter = st.policy.jitter;
             let now = Instant::now();
-            if st.recent.len() == RECENT_TURNS {
-                st.recent.pop_front();
+            let counted_for = now.duration_since(st.counted_since);
+            if counted_for >= RATE_SPAN {
+                st.last_rate = Some(st.turns as f64 / counted_for.as_secs_f64());
+                st.turns = 0;
+                st.counted_since = now;
             }
-            st.recent.push_back(now);
+            st.turns += 1;
             let held = match st.held_until {
                 Some(until) if until > now => until.duration_since(now),
                 _ => {

@@ -82,18 +82,22 @@ impl ExchangeSink for FanoutSink {
         Ok(())
     }
 
+    /// Every sink is flushed, also after one that failed. The first error is returned.
     async fn flush(&self) -> Result<(), EngineError> {
+        let mut first = Ok(());
         for s in &self.sinks {
-            s.flush().await?;
+            first = first.and(s.flush().await);
         }
-        Ok(())
+        first
     }
 
+    /// Every sink ends the job, also after one that failed. The first error is returned.
     async fn finish_job(&self, job_id: JobId) -> Result<(), EngineError> {
+        let mut first = Ok(());
         for s in &self.sinks {
-            s.finish_job(job_id).await?;
+            first = first.and(s.finish_job(job_id).await);
         }
-        Ok(())
+        first
     }
 }
 
@@ -1399,7 +1403,7 @@ impl ExchangeSink for SqliteSink {
     async fn finish_job(&self, job_id: JobId) -> Result<(), EngineError> {
         let flushed = self.flush_async().await;
         match self.lost.lock().unwrap().remove(&Some(job_id)) {
-            Some((count, first)) => Err(EngineError::Transport(format!("{count} results of the job could not be stored: {first}"))),
+            Some((count, first)) => Err(EngineError::Batch(format!("{count} results of the job could not be stored: {first}"))),
             None => flushed,
         }
     }

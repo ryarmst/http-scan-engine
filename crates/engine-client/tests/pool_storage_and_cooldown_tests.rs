@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use engine_client::pool::PoolKey;
-use engine_client::{HttpEngine, HttpEngineBuilder, JobHandle, MemorySink, SqliteSink};
+use engine_client::rate::JobRateLimiter;
+use engine_client::{ExchangeSink, FanoutSink, HttpEngine, HttpEngineBuilder, JobHandle, MemorySink, SqliteSink};
 use engine_core::{
-    ClientCertConfig, FlowStep, JobSnapshot, JobState, ProtocolPreference, RatePolicy, RequestPlan, SafetyPolicy,
+    ClientCertConfig, EngineError, ExchangeRecord, FlowStep, JobId, JobSnapshot, JobState, ProtocolPreference, RatePolicy, RequestPlan, SafetyPolicy,
     ScanJobSpec, StepAction, SyncStrategy, Target, TlsProfile, WireRequest, WorkloadSpec, SCAN_IR_VERSION,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -197,4 +198,72 @@ async fn the_teardown_of_a_batch_runs_after_a_failed_setup() {
     assert_eq!(snap.state, JobState::Failed, "the setup failed, so the job did");
     let paths: Vec<String> = seen.lock().unwrap().requests.iter().map(|(p, _)| p.clone()).collect();
     assert!(paths.contains(&"/undo".to_string()) && !paths.contains(&"/item".to_string()), "{paths:?}");
+}
+
+/// A sink that stores nothing and says so when the job ends. It counts how often it was asked.
+#[derive(Default)]
+struct Losing {
+    finished: Mutex<usize>,
+}
+
+#[async_trait::async_trait]
+impl ExchangeSink for Losing {
+    async fn on_exchange(&self, _record: Arc<ExchangeRecord>) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    async fn finish_job(&self, _job_id: JobId) -> Result<(), EngineError> {
+        *self.finished.lock().unwrap() += 1;
+        Err(EngineError::Batch("2 results of the job could not be stored: disk full".into()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_failed_and_lost_results_says_both_and_every_sink_ends_it() {
+    // Nothing listens here, so the batch fails, and so does the job.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let target = Target::http("127.0.0.1", closed.port());
+    let spec = job(WorkloadSpec::Batched {
+        strategy: SyncStrategy::Concurrent { max_in_flight: 2 },
+        rounds: 1,
+        round_delay: Duration::ZERO,
+        setup: vec![FlowStep {
+            id: "setup".into(),
+            session_slot: None,
+            action: StepAction::Send { plan: get(&target, "/a"), bindings: Vec::new(), pin_connection_alias: None },
+            extract: Vec::new(),
+            transitions: Vec::new(),
+        }],
+        items: vec![get(&target, "/b")],
+        teardown: Vec::new(),
+    });
+    let (first, second) = (Arc::new(Losing::default()), Arc::new(Losing::default()));
+    let sink = Arc::new(FanoutSink::new(vec![first.clone(), second.clone()]));
+    let engine = HttpEngineBuilder::new().build().unwrap();
+    let snap = ended(&engine.start_job(spec, sink).await.unwrap()).await;
+    assert_eq!(snap.state, JobState::Failed);
+    let error = snap.error.unwrap();
+    assert!(error.contains("could not be stored: disk full"), "{error}");
+    assert!(error.len() > "batch error: 2 results of the job could not be stored: disk full".len() + 10, "the job's own error is there too: {error}");
+    assert_eq!((*first.finished.lock().unwrap(), *second.finished.lock().unwrap()), (1, 1), "the second sink ends the job after the first failed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_without_a_limit_steps_down_from_the_rate_at_which_it_sends() {
+    // The start of a job: as many turns as it may have requests in flight, within a moment.
+    let limiter = JobRateLimiter::new(RatePolicy::default());
+    for _ in 0..10 {
+        limiter.acquire_pace().await;
+    }
+    let after_burst = limiter.throttle(0.5, 1.0).await.unwrap();
+    assert_eq!(after_burst, 25.0, "ten turns in a moment are not a rate, so the default of 50 is halved");
+
+    // Twenty turns a second for a while.
+    let limiter = JobRateLimiter::new(RatePolicy::default());
+    for _ in 0..30 {
+        limiter.acquire_pace().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let stepped = limiter.throttle(0.5, 1.0).await.unwrap();
+    assert!((7.0..=11.0).contains(&stepped), "half of about 20 a second: {stepped}");
 }
