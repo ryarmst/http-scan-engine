@@ -281,6 +281,9 @@ impl DefaultHttpEngine {
         }
         self.guardrail
             .check_url_and_safety(&plan.target.url_of(&materialized_req), plan.options.safety_class)?;
+        if effective_proto == ProtocolPreference::Http3Only && plan.target.scheme != Scheme::Https {
+            return Err(engine_h3::unsupported_error());
+        }
         self.guardrail.spend(1)?;
 
         let mut dial_target = plan.target.clone();
@@ -395,9 +398,6 @@ impl DefaultHttpEngine {
         };
 
         if effective_proto == ProtocolPreference::Http3Only {
-            if dial_target.scheme != Scheme::Https {
-                return Err(engine_h3::unsupported_error());
-            }
             let dial_lock = self.inner.pool.dial_lock(&pool_key).await;
             let guard = dial_lock.lock().await;
             if let Some((h3, mut meta, _sg)) = self.inner.pool.acquire_h3(&pool_key).await {
@@ -580,10 +580,11 @@ impl DefaultHttpEngine {
         }
     }
 
-    /// See [`resend_after`]. A request that the server may have received already counts twice.
+    /// See [`resend_after`]. Counts the second request, unless the first one was never sent.
     fn resend_after(&self, plan: &RequestPlan, err: EngineError) -> Result<bool, EngineError> {
+        let sent = !matches!(err, EngineError::NotSent(_));
         let again = resend_after(plan, err)?;
-        if again {
+        if sent {
             self.guardrail.spend(1)?;
         }
         Ok(again)
@@ -876,7 +877,7 @@ impl HttpEngine for DefaultHttpEngine {
 /// that does no harm, or the error.
 fn resend_after(plan: &RequestPlan, err: EngineError) -> Result<bool, EngineError> {
     match err {
-        EngineError::NotProcessed(_) => Ok(false),
+        EngineError::NotSent(_) | EngineError::Refused(_) => Ok(false),
         EngineError::ConnectionClosed(_) | EngineError::Transport(_)
             if plan.request.is_repeatable() && plan.options.safety_class == SafetyClass::Safe =>
         {

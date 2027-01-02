@@ -129,14 +129,14 @@ The cookies are those for the address that the request ends up with, also if a p
 - each attempt of a request. One that is sent again after its session was renewed counts again.
 - `verify_session` checks
 - redirects that the engine follows
-- requests that it sends twice because a [reused connection](#reused-connections) closed
+- requests that it sends twice because a [reused connection](#reused-connections) closed, or because an HTTP/2 server refused the stream
 - each request of a gate or batch, and each on a connection that a flow or a program opened
 
-It includes requests whose connection failed. After a restart of the daemon, `sent` of an interrupted job is at least what its records show, because requests without a record may be missing.
+It includes requests whose connection failed, but not those that the engine refuses by itself, such as an HTTP/3 request to an `http` address. After a restart of the daemon, `sent` of an interrupted job is at least what its records show, because requests without a record may be missing.
 
 `execution.max_requests` sets how many requests a job may send. The first one beyond that isn't sent, and the job ends as `aborted`, with the source `limit:max_requests` in `pause_reason`. A job that needs exactly as many as it may send completes. At the limit:
 
-- A request that wasn't sent has no record.
+- A request that wasn't sent has no record. Neither has one that couldn't be sent a second time.
 - If a redirect isn't followed, the answer before it is stored, with the reason in `redirect_refused`.
 - If a `verify_session` check can't be sent, the answer that needed it isn't stored, because it may only say that the session had ended.
 - The requests of a last-byte, single-packet or HTTP/3 gate go out together or not at all. `concurrent` and `paced` gates send what is left.

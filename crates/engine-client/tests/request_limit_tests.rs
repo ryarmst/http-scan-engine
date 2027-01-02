@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use engine_client::{HttpEngine, HttpEngineBuilder, MemorySink, ProgramJobConfig, ScanContext, ScanProgram};
 use engine_core::{
-    ConnectOptions, Criterion, CriterionKind, EngineError, ExchangeRecord, FlowSpec, FlowStep, JobSnapshot, JobState, RatePolicy, RedirectPolicy,
+    ConnectOptions, Criterion, CriterionKind, EngineError, ExchangeRecord, ProtocolPreference, FlowSpec, FlowStep, JobSnapshot, JobState, RatePolicy, RedirectPolicy,
     RequestPlan, SafetyPolicy, ScanJobSpec, SessionSlotSpec, SessionVerifyCheck, SlotConnectionAffinity, StepAction, SyncStrategy,
     Target, TemplatedStepRequest, WireRequest, WorkloadSpec, SCAN_IR_VERSION,
 };
@@ -284,4 +284,40 @@ async fn the_connections_of_a_program_count_and_it_cannot_ignore_the_limit() {
         let snap = tokio::time::timeout(Duration::from_secs(10), handle.ended()).await.unwrap();
         assert_eq!((snap.state, snap.sent, count(&log)), (state, sent, sent), "{most:?}");
     }
+}
+
+/// Prepares what the engine refuses by itself, and then sends a good request.
+struct Refused(Target);
+
+#[async_trait::async_trait]
+impl ScanProgram for Refused {
+    async fn run(&self, ctx: ScanContext) -> Result<(), EngineError> {
+        let mut http3 = get(&self.0, "/h3");
+        http3.target.protocol = ProtocolPreference::Http3Only;
+        let last_byte = SyncStrategy::Http1LastByteSync {
+            tail_bytes: 1,
+            warmup_connections: false,
+            inter_stage_delay: Duration::ZERO,
+            disable_nagle_on_flush: true,
+        };
+        for strategy in [SyncStrategy::Http3Burst, last_byte] {
+            let mut gate = ctx.batch(strategy);
+            gate.queue(http3.clone());
+            assert_eq!(gate.prepare().await.err().unwrap().kind(), "unsupported_protocol");
+        }
+        assert_eq!(ctx.send(http3).await.err().unwrap().kind(), "unsupported_protocol");
+        ctx.send(get(&self.0, "/good")).await.map(|_| ())
+    }
+}
+
+#[tokio::test]
+async fn what_the_engine_refuses_by_itself_uses_up_nothing() {
+    let (target, log) = server().await;
+    let mut config = ProgramJobConfig::new("refused").with_safety(SafetyPolicy::disabled());
+    config.execution.max_requests = Some(1);
+    let engine = HttpEngineBuilder::new().build().unwrap();
+    let handle = engine.start_program(config, Arc::new(Refused(target)), Arc::new(MemorySink::new())).await.unwrap();
+    let snap = tokio::time::timeout(Duration::from_secs(10), handle.ended()).await.unwrap();
+    assert_eq!((snap.state, snap.sent), (JobState::Completed, 1), "{snap:?}");
+    assert_eq!(*log.lock().unwrap(), ["/good"]);
 }

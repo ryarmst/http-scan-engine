@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use engine_client::{ExchangeQueryFilter, ExchangeSink, HttpEngine, HttpEngineBuilder, SqliteSink};
+use engine_client::{ExchangeQueryFilter, ExchangeSink, HttpEngine, HttpEngineBuilder, MemorySink, SqliteSink};
 use engine_core::{
     HpackEncodingPolicy, HpackField, JobState, ProtocolPreference, RatePolicy, RedirectPolicy,
     RequestPlan, SafetyClass, SafetyPolicy, ScanJobSpec, Target, TlsProfile, WireRequest, WorkloadSpec, SCAN_IR_VERSION,
@@ -434,6 +434,25 @@ async fn http2_resends_only_what_the_server_did_not_process() {
         assert_eq!(rec.is_ok(), ok, "{method} {path}");
         assert_eq!(rec.is_ok_and(|r| r.resent), resent, "{method} {path}");
         assert_eq!(count(&log, &format!("{method} {path}")), times, "{method} {path}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_an_http2_server_refused_counts_towards_the_limit() {
+    for path in ["/refuse", "/goaway"] {
+        for (most, state, sent) in [(None, JobState::Completed, 3), (Some(3), JobState::Completed, 3), (Some(2), JobState::Aborted, 2)] {
+            let (target, log) = h2_target().await;
+            let spec: ScanJobSpec = serde_json::from_value(serde_json::json!({
+                "name": "refused",
+                "workload": { "type": "requests", "items": [plan(&target, "GET", "/ok"), plan(&target, "GET", path)] },
+                "execution": { "max_requests": most },
+                "rate": { "max_concurrency": 1 },
+            }))
+            .unwrap();
+            let handle = HttpEngineBuilder::new().build().unwrap().start_job(spec, Arc::new(MemorySink::new())).await.unwrap();
+            let snap = tokio::time::timeout(Duration::from_secs(10), handle.ended()).await.unwrap();
+            assert_eq!((snap.state, snap.sent, log.lock().unwrap().len() as u64), (state, sent, sent), "{path} {most:?}");
+        }
     }
 }
 

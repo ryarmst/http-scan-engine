@@ -300,13 +300,12 @@ impl RequestBatch for DefaultRequestBatch {
                     ));
                     plans.push(item.plan);
                 }
-                // They go out together or not at all.
-                self.guardrail.spend(plans.len() as u64)?;
-
                 let first = &plans[0];
                 if first.target.scheme != Scheme::Https {
                     return Err(engine_h3::unsupported_error());
                 }
+                // They go out together or not at all.
+                self.guardrail.spend(plans.len() as u64)?;
                 let tls_profile = first
                     .options
                     .tls_profile
@@ -374,6 +373,9 @@ impl RequestBatch for DefaultRequestBatch {
                 let inter_stage_delay = *inter_stage_delay;
                 let mut prepared_items = Vec::with_capacity(self.queued.len());
                 for item in self.queued.drain(..) {
+                    if item.plan.target.protocol == ProtocolPreference::Http3Only {
+                        return Err(EngineError::UnsupportedProtocol("Http1LastByteSync can't use http/3".into()));
+                    }
                     let mut materialized = if item.plan.derived_fields.is_empty() {
                         item.plan.request.clone()
                     } else {

@@ -50,10 +50,13 @@ pub enum EngineError {
     #[error("connection closed: {0}")]
     ConnectionClosed(String),
 
-    /// The connection closed, and the server certainly didn't process the request. It was never
-    /// sent, or an HTTP/2 server refused it (RFC 9113, section 8.7).
+    /// The connection closed before the request was sent.
     #[error("connection closed: {0}")]
-    NotProcessed(String),
+    NotSent(String),
+
+    /// An HTTP/2 server got the request and guarantees that it didn't process it (RFC 9113, section 8.7).
+    #[error("connection closed: {0}")]
+    Refused(String),
 
     /// The request failed, and it or one of its redirects had been sent twice. See
     /// [`crate::ExchangeRecord::resent`].
@@ -118,7 +121,7 @@ impl EngineError {
             EngineError::Tls(_) => "tls",
             EngineError::Proxy(_) => "proxy",
             EngineError::Timeout { .. } => "timeout",
-            EngineError::ConnectionClosed(_) | EngineError::NotProcessed(_) => "connection_closed",
+            EngineError::ConnectionClosed(_) | EngineError::NotSent(_) | EngineError::Refused(_) => "connection_closed",
             EngineError::Resent(err) => err.kind(),
             EngineError::NotFound(_) => "not_found",
             EngineError::Batch(_) => "batch",
