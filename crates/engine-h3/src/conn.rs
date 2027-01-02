@@ -256,7 +256,7 @@ impl QuinnH3Connection {
                 .connection
                 .open_bi()
                 .await
-                .map_err(|e| EngineError::NotProcessed(format!("QUIC open_bi failed: {e}")))?;
+                .map_err(|e| EngineError::NotSent(format!("QUIC open_bi failed: {e}")))?;
             let stream_id = u64::from(send.id());
 
             let write_started_mono_ns = mono_now_ns();

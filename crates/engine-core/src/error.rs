@@ -19,6 +19,10 @@ pub enum EngineError {
         max_allowed: crate::SafetyClass,
     },
 
+    /// The job has sent as many requests as it may. This one wasn't sent.
+    #[error("the job may send only {0} requests")]
+    RequestLimit(u64),
+
     #[error("insertion error: {0}")]
     Insertion(String),
 
@@ -46,10 +50,13 @@ pub enum EngineError {
     #[error("connection closed: {0}")]
     ConnectionClosed(String),
 
-    /// The connection closed, and the server certainly didn't process the request. It was never
-    /// sent, or an HTTP/2 server refused it (RFC 9113, section 8.7).
+    /// The connection closed before the request was sent.
     #[error("connection closed: {0}")]
-    NotProcessed(String),
+    NotSent(String),
+
+    /// An HTTP/2 server got the request and guarantees that it didn't process it (RFC 9113, section 8.7).
+    #[error("connection closed: {0}")]
+    Refused(String),
 
     /// The request failed, and it or one of its redirects had been sent twice. See
     /// [`crate::ExchangeRecord::resent`].
@@ -81,7 +88,23 @@ impl ExchangeError {
     }
 }
 
+impl ExchangeError {
+    /// Whether the request wasn't sent because the job has reached its `max_requests`.
+    pub fn is_request_limit(&self) -> bool {
+        self.kind == "request_limit"
+    }
+}
+
 impl EngineError {
+    /// Whether the job has reached its `max_requests`.
+    pub fn is_request_limit(&self) -> bool {
+        match self {
+            EngineError::RequestLimit(_) => true,
+            EngineError::Resent(err) => err.is_request_limit(),
+            _ => false,
+        }
+    }
+
     /// The name stored as `error_kind`.
     pub fn kind(&self) -> &'static str {
         match self {
@@ -89,6 +112,7 @@ impl EngineError {
             EngineError::UnsupportedProtocol(_) => "unsupported_protocol",
             EngineError::ScopeBlocked { .. } => "scope_blocked",
             EngineError::SafetyClassExceeded { .. } => "safety_class_exceeded",
+            EngineError::RequestLimit(_) => "request_limit",
             EngineError::Insertion(_) => "insertion",
             EngineError::DerivedField(_) => "derived_field",
             EngineError::Serialization(_) => "serialization",
@@ -97,7 +121,7 @@ impl EngineError {
             EngineError::Tls(_) => "tls",
             EngineError::Proxy(_) => "proxy",
             EngineError::Timeout { .. } => "timeout",
-            EngineError::ConnectionClosed(_) | EngineError::NotProcessed(_) => "connection_closed",
+            EngineError::ConnectionClosed(_) | EngineError::NotSent(_) | EngineError::Refused(_) => "connection_closed",
             EngineError::Resent(err) => err.kind(),
             EngineError::NotFound(_) => "not_found",
             EngineError::Batch(_) => "batch",

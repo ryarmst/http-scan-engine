@@ -189,6 +189,8 @@ impl RequestBatch for DefaultRequestBatch {
                     ));
                     plans.push(item.plan);
                 }
+                // They go out together or not at all.
+                self.guardrail.spend(plans.len() as u64)?;
 
                 // Dial ONE shared HTTP/2 connection using the first item's target & profiles.
                 let first = &plans[0];
@@ -298,11 +300,12 @@ impl RequestBatch for DefaultRequestBatch {
                     ));
                     plans.push(item.plan);
                 }
-
                 let first = &plans[0];
                 if first.target.scheme != Scheme::Https {
                     return Err(engine_h3::unsupported_error());
                 }
+                // They go out together or not at all.
+                self.guardrail.spend(plans.len() as u64)?;
                 let tls_profile = first
                     .options
                     .tls_profile
@@ -368,27 +371,35 @@ impl RequestBatch for DefaultRequestBatch {
             } => {
                 let tail_bytes = *tail_bytes;
                 let inter_stage_delay = *inter_stage_delay;
-                let mut handles = Vec::with_capacity(self.queued.len());
-
+                let mut prepared_items = Vec::with_capacity(self.queued.len());
                 for item in self.queued.drain(..) {
-                    let connector = self.connector.clone();
-                    let guardrail = self.guardrail.clone();
-                    handles.push(tokio::spawn(async move {
-                        let mut materialized = if item.plan.derived_fields.is_empty() {
-                            item.plan.request.clone()
-                        } else {
-                            apply_derived_fields(
-                                item.plan.request.clone(),
-                                &item.plan.derived_fields,
-                                &MaterializeContext::default(),
-                            )?
-                        };
-                        // Derived fields can change the address too.
-                        guardrail.check_url_and_safety(&item.plan.target.url_of(&materialized), item.plan.options.safety_class)?;
-                        if let Some(fp) = &item.plan.options.client_fingerprint {
-                            materialized.apply_header_order(&fp.default_header_order);
-                        }
+                    if item.plan.target.protocol == ProtocolPreference::Http3Only {
+                        return Err(EngineError::UnsupportedProtocol("Http1LastByteSync can't use http/3".into()));
+                    }
+                    let mut materialized = if item.plan.derived_fields.is_empty() {
+                        item.plan.request.clone()
+                    } else {
+                        apply_derived_fields(
+                            item.plan.request.clone(),
+                            &item.plan.derived_fields,
+                            &MaterializeContext::default(),
+                        )?
+                    };
+                    // Derived fields can change the address too.
+                    self.guardrail
+                        .check_url_and_safety(&item.plan.target.url_of(&materialized), item.plan.options.safety_class)?;
+                    if let Some(fp) = &item.plan.options.client_fingerprint {
+                        materialized.apply_header_order(&fp.default_header_order);
+                    }
+                    prepared_items.push((item, materialized));
+                }
+                // They go out together or not at all.
+                self.guardrail.spend(prepared_items.len() as u64)?;
 
+                let mut handles = Vec::with_capacity(prepared_items.len());
+                for (item, materialized) in prepared_items {
+                    let connector = self.connector.clone();
+                    handles.push(tokio::spawn(async move {
                         let full_wire = serialize_request(&materialized, &item.plan.target)?;
                         let (prefix, tail) = split_tail(&full_wire, tail_bytes);
 

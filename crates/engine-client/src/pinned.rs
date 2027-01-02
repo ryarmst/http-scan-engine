@@ -96,6 +96,7 @@ impl PinnedConnection for H1PinnedConnection {
         let url = self.target.url_of(&req);
         self.guardrail
             .check_url_and_safety(&url, opts.safety_class)?;
+        self.guardrail.spend(1)?;
 
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let reused = seq > 0;
@@ -142,6 +143,7 @@ impl PinnedConnection for H1PinnedConnection {
             self.guardrail
                 .check_url_and_safety(&url, opts.safety_class)?;
         }
+        self.guardrail.spend(reqs.len() as u64)?;
 
         let base_seq = self.seq.fetch_add(reqs.len() as u64, Ordering::Relaxed);
         let reused = base_seq > 0;
@@ -262,6 +264,7 @@ impl PinnedConnection for H2PinnedConnection {
         let url = self.target.url_of(&req);
         self.guardrail
             .check_url_and_safety(&url, opts.safety_class)?;
+        self.guardrail.spend(1)?;
 
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let reused = seq > 0;
@@ -305,6 +308,7 @@ impl PinnedConnection for H2PinnedConnection {
             self.guardrail
                 .check_url_and_safety(&url, opts.safety_class)?;
         }
+        self.guardrail.spend(reqs.len() as u64)?;
 
         let base_seq = self.seq.fetch_add(reqs.len() as u64, Ordering::Relaxed);
         let conn_timings = self.initial_timings.take().unwrap_or_default();
@@ -425,6 +429,7 @@ impl PinnedConnection for H3PinnedConnection {
         let url = self.target.url_of(&req);
         self.guardrail
             .check_url_and_safety(&url, opts.safety_class)?;
+        self.guardrail.spend(1)?;
 
         if let Some(fp) = &opts.client_fingerprint {
             req.apply_header_order(&fp.default_header_order);
@@ -472,6 +477,7 @@ impl PinnedConnection for H3PinnedConnection {
             self.guardrail
                 .check_url_and_safety(&url, opts.safety_class)?;
         }
+        self.guardrail.spend(reqs.len() as u64)?;
 
         let base_seq = self.seq.fetch_add(reqs.len() as u64, Ordering::Relaxed);
         let conn_timings = self.initial_timings.take().unwrap_or_default();

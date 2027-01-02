@@ -46,7 +46,7 @@ pub use metrics::{
 pub use options::{
     BatchPrepareReport, BatchResult, ClientCertConfig, ClientFingerprintProfile, ConnectOptions,
     Http2Profile, Http3Profile, ProxyConfig, PseudoHeader, RedirectPolicy, RequestOptions,
-    RequestPlan, ScopeGuardrail, SocketOptions, SyncStrategy, TimeoutConfig, TlsFingerprintSpec,
+    RequestBudget, RequestPlan, ScopeGuardrail, SocketOptions, SyncStrategy, TimeoutConfig, TlsFingerprintSpec,
     TlsProfile, TlsVersionBound,
 };
 pub use types::{

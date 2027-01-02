@@ -237,6 +237,10 @@ impl DefaultHttpEngine {
         expand_job(spec, &self.inner.payload_store, self.inner.max_job_requests.min(crate::expand::MAX_EXPANDED_REQUESTS)).await
     }
 
+    pub(crate) fn request_limit_reached(&self) -> Option<u64> {
+        self.guardrail.request_limit_reached()
+    }
+
     pub(crate) fn max_job_requests(&self) -> u64 {
         self.inner.max_job_requests
     }
@@ -277,6 +281,10 @@ impl DefaultHttpEngine {
         }
         self.guardrail
             .check_url_and_safety(&plan.target.url_of(&materialized_req), plan.options.safety_class)?;
+        if effective_proto == ProtocolPreference::Http3Only && plan.target.scheme != Scheme::Https {
+            return Err(engine_h3::unsupported_error());
+        }
+        self.guardrail.spend(1)?;
 
         let mut dial_target = plan.target.clone();
         dial_target.protocol = effective_proto;
@@ -325,7 +333,7 @@ impl DefaultHttpEngine {
                             .build_record(plan, out.sent_request, out.response, out.metrics, meta)
                             .await);
                     }
-                    Err(e) => *resent |= resend_after(plan, e)?,
+                    Err(e) => *resent |= self.resend_after(plan, e)?,
                 }
             }
         } else if effective_proto != ProtocolPreference::Http1Only {
@@ -346,7 +354,7 @@ impl DefaultHttpEngine {
                             .build_record(plan, out.sent_request, out.response, out.metrics, meta)
                             .await);
                     }
-                    Err(e) => *resent |= resend_after(plan, e)?,
+                    Err(e) => *resent |= self.resend_after(plan, e)?,
                 }
             }
         }
@@ -374,7 +382,7 @@ impl DefaultHttpEngine {
                             .await);
                     }
                     Err(e) if h1.stream().io_metrics().bytes_read > 0 => return Err(e),
-                    Err(e) => *resent |= resend_after(plan, e)?,
+                    Err(e) => *resent |= self.resend_after(plan, e)?,
                 }
             }
         }
@@ -390,9 +398,6 @@ impl DefaultHttpEngine {
         };
 
         if effective_proto == ProtocolPreference::Http3Only {
-            if dial_target.scheme != Scheme::Https {
-                return Err(engine_h3::unsupported_error());
-            }
             let dial_lock = self.inner.pool.dial_lock(&pool_key).await;
             let guard = dial_lock.lock().await;
             if let Some((h3, mut meta, _sg)) = self.inner.pool.acquire_h3(&pool_key).await {
@@ -575,6 +580,16 @@ impl DefaultHttpEngine {
         }
     }
 
+    /// See [`resend_after`]. Counts the second request, unless the first one was never sent.
+    fn resend_after(&self, plan: &RequestPlan, err: EngineError) -> Result<bool, EngineError> {
+        let sent = !matches!(err, EngineError::NotSent(_));
+        let again = resend_after(plan, err)?;
+        if sent {
+            self.guardrail.spend(1)?;
+        }
+        Ok(again)
+    }
+
     async fn build_record(
         &self,
         plan: &RequestPlan,
@@ -634,12 +649,20 @@ impl HttpEngine for DefaultHttpEngine {
 
         let mut hops = 0usize;
         let mut resent = false;
+        /// Says in the last answer why its redirect wasn't followed.
+        fn refused(mut record: ExchangeRecord, e: &EngineError) -> ExchangeRecord {
+            record.metrics.redirect_refused = Some(e.to_string());
+            record
+        }
+        let mut last: Option<ExchangeRecord> = None;
         loop {
             let mut hop_resent = false;
             let result = self.execute_single_hop(&current_plan, &mut hop_resent).await;
             resent |= hop_resent;
             let record = match result {
                 Ok(record) => ExchangeRecord { resent, ..record },
+                // The redirect is one request too many, and the answer before it stays.
+                Err(e) if last.is_some() && e.is_request_limit() => return Ok(refused(last.unwrap(), &e)),
                 Err(e) if resent => return Err(EngineError::Resent(Box::new(e))),
                 Err(e) => return Err(e),
             };
@@ -664,12 +687,9 @@ impl HttpEngine for DefaultHttpEngine {
             current_plan = match next {
                 Ok(next) => next,
                 // This response is an answer, so it is worth more than the error.
-                Err(e) => {
-                    let mut record = record;
-                    record.metrics.redirect_refused = Some(e.to_string());
-                    return Ok(record);
-                }
+                Err(e) => return Ok(refused(record, &e)),
             };
+            last = Some(record);
             hops += 1;
         }
     }
@@ -857,7 +877,7 @@ impl HttpEngine for DefaultHttpEngine {
 /// that does no harm, or the error.
 fn resend_after(plan: &RequestPlan, err: EngineError) -> Result<bool, EngineError> {
     match err {
-        EngineError::NotProcessed(_) => Ok(false),
+        EngineError::NotSent(_) | EngineError::Refused(_) => Ok(false),
         EngineError::ConnectionClosed(_) | EngineError::Transport(_)
             if plan.request.is_repeatable() && plan.options.safety_class == SafetyClass::Safe =>
         {

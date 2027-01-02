@@ -112,7 +112,7 @@ impl PendingStreamState {
                     self.stream_id
                 );
                 return Err(if self.refused {
-                    EngineError::NotProcessed(msg)
+                    EngineError::Refused(msg)
                 } else {
                     EngineError::ConnectionClosed(msg)
                 });
@@ -1190,7 +1190,7 @@ impl H2MultiplexClient {
 
         if self.tx.send(cmd).await.is_err() {
             self.in_flight.fetch_sub(1, Ordering::Relaxed);
-            return Err(EngineError::NotProcessed(
+            return Err(EngineError::NotSent(
                 "HTTP/2 multiplex driver closed".into(),
             ));
         }
@@ -1268,7 +1268,7 @@ impl H2Connection {
                                 for cmd in batch {
                                     if !self.is_healthy() {
                                         in_flight_drv.fetch_sub(1, Ordering::Relaxed);
-                                        let _ = cmd.reply.send(Err(EngineError::NotProcessed(
+                                        let _ = cmd.reply.send(Err(EngineError::NotSent(
                                             "HTTP/2 connection received GOAWAY or closed".into(),
                                         )));
                                         continue;
@@ -1401,7 +1401,7 @@ impl H2Connection {
             rx.close();
             while let Some(cmd) = rx.recv().await {
                 in_flight_drv.fetch_sub(1, Ordering::Relaxed);
-                let _ = cmd.reply.send(Err(EngineError::NotProcessed(
+                let _ = cmd.reply.send(Err(EngineError::NotSent(
                     "HTTP/2 connection closed before the request was sent".into(),
                 )));
             }

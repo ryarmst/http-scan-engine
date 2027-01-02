@@ -346,7 +346,13 @@ impl SessionSlotManager {
             verify_plan.request = dress(&placements, &cookies, &verify_plan.target, verify_plan.request)?;
 
             let (target, url) = (verify_plan.target.clone(), verify_plan.effective_url());
-            if let Ok(vrec) = engine.send(verify_plan).await {
+            let checked = engine.send(verify_plan).await;
+            // A check that the limit of the job has cut short doesn't say whether the session has ended.
+            let whole = checked.as_ref().is_ok_and(|rec| rec.metrics.redirect_refused.is_none());
+            if let Some(most) = engine.request_limit_reached().filter(|_| !whole) {
+                return Err(EngineError::RequestLimit(most));
+            }
+            if let Ok(vrec) = checked {
                 if let Some(vresp) = &vrec.response {
                     let mut st = handle.state.lock().await;
                     if st.spec.cookie_jar && st.generation == sent_generation {
